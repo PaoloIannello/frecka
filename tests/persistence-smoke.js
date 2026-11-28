@@ -4954,6 +4954,141 @@
       return () => { prototype.transaction = original; };
     }
     return [
+      ...["custom", "hair"].flatMap(template => ["success", "settings", "catalog"].map(failure => ({
+        name: `ONBOARDING-005A F1-01–10: atomare Bereichsanlage ${template}/${failure}, Rollback, Reload und Retry`,
+        run: async () => {
+          const test = await fixture(`area-atomic-${template}-${failure}`, "extra", "started", 320);
+          let restoreFault = () => {};
+          await runWithCleanup(async () => {
+            await test.start();
+            for (let step = 2; step <= 7; step += 1) await test.step(step);
+            test.doc().querySelector('[data-action="business-area-add"]').click();
+            await waitFor(() => test.doc().querySelector('[data-template-choice="custom"]'));
+            const before = await test.client.exportTenantSnapshot();
+            const beforeRuntime = test.doc().querySelectorAll(".business-area-row").length;
+            const runtimeKeys = ["businessAreas", "serviceLocations", "catalog", "categories", "templateImportStatus"];
+            const runtimeBefore = Object.fromEntries(runtimeKeys.map(key => [key, clone(test.frame.contentWindow.PROTOTYPE_DATA[key])]));
+            const prototype = test.frame.contentWindow.IDBObjectStore.prototype;
+            const originalPut = prototype.put;
+            let injected = false;
+            let settingsPutSucceeded = false;
+            prototype.put = function (...args) {
+              const request = originalPut.apply(this, args);
+              if (failure !== "success" && !injected && this.name === failure) {
+                injected = true;
+                const transaction = this.transaction;
+                request.addEventListener("success", () => transaction.abort());
+              }
+              if (this.name === "settings") request.addEventListener("success", () => { settingsPutSucceeded = true; });
+              return request;
+            };
+            restoreFault = () => { prototype.put = originalPut; };
+            const choose = async () => {
+              test.doc().querySelector(`[data-template-choice="${template}"]`).click();
+              if (template !== "custom") {
+                await waitFor(() => test.doc().querySelector('[data-action="template-use"]'));
+                test.doc().querySelector('[data-action="template-use"]').click();
+              }
+            };
+            await choose();
+            if (failure !== "success") {
+              await waitFor(() => test.doc().querySelector(".settings-save-notice"));
+              assert(injected, "Schreibfehler wurde nicht injiziert");
+              if (failure === "catalog") assert(settingsPutSucceeded, "Zweiter Fehler wurde nicht nach dem Settings-put ausgelöst");
+              assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Fehler hinterließ dauerhaft einen Teilstand");
+              for (const key of runtimeKeys) assertDeepEqual(test.frame.contentWindow.PROTOTYPE_DATA[key], runtimeBefore[key], `Laufzeitrollback von ${key} unvollständig`);
+              restoreFault();
+              const reloaded = await test.open();
+              assert(reloaded.contentDocument.querySelector('[data-action="setup-start"]'), "Reload nach Fehler nicht möglich");
+              assertDeepEqual(reloaded.contentWindow.PROTOTYPE_DATA.businessAreas, runtimeBefore.businessAreas, "Reload erhielt einen unbestätigten Bereich");
+              assertDeepEqual(reloaded.contentWindow.PROTOTYPE_DATA.serviceLocations, runtimeBefore.serviceLocations, "Reload erhielt unbestätigte Zuordnungen");
+              test.doc().querySelector("#bottomSheetClose").click();
+              test.doc().querySelector("[data-setup-back]").click();
+              await waitFor(() => test.doc().querySelector('[data-setup-step="6"]'));
+              await test.step(7);
+              assertEqual(test.doc().querySelectorAll(".business-area-row").length, beforeRuntime, "Ungespeicherter Bereich blieb in der Laufzeitquelle");
+              const afterRollback = await test.client.exportTenantSnapshot();
+              assertDeepEqual(afterRollback.stores.settings.businessAreas, before.stores.settings.businessAreas, "Laufzeitbereich wurde beim nächsten Speichern übernommen");
+              assertDeepEqual(afterRollback.stores.settings.serviceLocations, before.stores.settings.serviceLocations, "Leistungsortzuordnungen wurden nicht zurückgerollt");
+              assertDeepEqual(afterRollback.stores.catalog, before.stores.catalog, "Katalogrollback unvollständig");
+              test.doc().querySelector('[data-action="business-area-add"]').click();
+              await waitFor(() => test.doc().querySelector('[data-template-choice="custom"]'));
+              await choose();
+            }
+            await waitFor(async () => (await test.client.readSettings()).businessAreas.length === before.stores.settings.businessAreas.length + 1);
+            const after = await test.client.exportTenantSnapshot();
+            const added = after.stores.settings.businessAreas.filter(area => !before.stores.settings.businessAreas.some(old => old.id === area.id));
+            assertEqual(added.length, 1, "Retry erzeugte doppelte Bereiche");
+            assertEqual(added[0].companyId, before.stores.settings.activeCompanyId, "Fremdes Unternehmen verändert");
+            assertDeepEqual(after.stores.settings.companies, before.stores.settings.companies, "Profil, Nummern oder Lizenz verändert");
+            for (const area of before.stores.settings.businessAreas) assertDeepEqual(after.stores.settings.businessAreas.find(entry => entry.id === area.id), area, "Vorhandener Bereich verändert");
+            for (const location of before.stores.settings.serviceLocations) {
+              const written = after.stores.settings.serviceLocations.find(entry => entry.id === location.id);
+              assertDeepEqual(written.businessAreaIds.filter(id => id !== added[0].id), location.businessAreaIds, "Vorhandene Zuordnungen verloren");
+            }
+            assertEqual(after.stores.catalog.items.filter(item => item.businessAreaId === added[0].id).length > 0, template !== "custom", "Vorlagendaten fehlen oder wurden verdoppelt");
+            for (const key of ["receipts", "vouchers", "customers", "prescriptions", "treatmentRecords"]) assertDeepEqual(after.stores[key], before.stores[key], `${key} verändert`);
+          }, async () => { restoreFault(); await test.clean(); });
+        }
+      }))),
+      {
+        name: "ONBOARDING-005A F4-01–09: neutrale Defaults für B/C, Profilwechsel, Nummern, Lizenz und Backup/Restore",
+        run: async () => {
+          const test = await fixture("neutral-defaults", "first", "started");
+          await runWithCleanup(async () => {
+            let settings = await test.client.readSettings();
+            const first = api.activeCompanyProfile(settings);
+            first.receiptSettings.footerText = "Nur Unternehmen A";
+            first.receiptSettings.thankYouText = "Individuell A";
+            first.receiptSettings.language = "Individuell A";
+            first.paymentChoices.forEach(choice => { choice.active = choice.id === "ec"; });
+            first.taxSettings.rates = [{ id: "individual", rate: 5, active: true }];
+            first.taxSettings.defaultRate = 5;
+            settings = await test.client.writeSettings(settings);
+            const oldA = clone(settings.companies[0]);
+            // Use the real app realm after loading A's individual runtime values;
+            // reading PROTOTYPE_DATA lazily instead of captured defaults must fail.
+            const reloaded = await test.open();
+            const profileApi = reloaded.contentWindow.FRECKA_PERSISTENCE;
+            const inAppRealm = value => reloaded.contentWindow.JSON.parse(JSON.stringify(value));
+            const baseDefaults = window.PROTOTYPE_DATA;
+            const add = async (code, owner) => {
+              settings = await test.client.writeSettings(profileApi.createCompanyProfileSettings(inAppRealm(settings), inAppRealm({
+                profileCode: code, createdAt: "2031-01-02T12:00:00.000Z",
+                company: { owner, street: "Testweg", houseNumber: "1", zip: "12345", city: "Testort" }
+              }), test.client.tenantId));
+              const profile = api.activeCompanyProfile(settings);
+              assertEqual(profile.receiptSettings.footerText, baseDefaults.receiptSettings.footerText, "Fremder Fußtext übernommen");
+              assertEqual(profile.receiptSettings.thankYouText, baseDefaults.receiptSettings.thankYouText, "Fremder Dankestext übernommen");
+              assertEqual(profile.receiptSettings.language, baseDefaults.receiptSettings.language, "Fremde Dokumentsprache übernommen");
+              assertDeepEqual(profile.paymentChoices, baseDefaults.paymentChoices, "Fremde Zahlungsarten übernommen");
+              assertDeepEqual(profile.taxSettings.rates, baseDefaults.taxSettings.rates, "Fremde Steuersätze übernommen");
+              assertEqual(profile.receiptSettings.numbering.nextSequences.receipt["2031"], 1, "Nummernkreis nicht unabhängig");
+              assertEqual(api.companyProductiveStatus(settings, profile.id).productive, false, "Zusatzprofil unberechtigt freigegeben");
+              assert(profile.license.licenseId !== oldA.license.licenseId, "Lizenz kopiert");
+              return profile;
+            };
+            const b = await add("BB", "Test B");
+            b.receiptSettings.footerText = "Nur Unternehmen B";
+            b.paymentChoices.forEach(choice => { choice.active = choice.id === "cash"; });
+            b.taxSettings.rates = [{ id: "individual-b", rate: 6, active: true }];
+            b.taxSettings.defaultRate = 6;
+            settings = await test.client.writeSettings(settings);
+            const oldB = clone(api.activeCompanyProfile(settings));
+            await add("CC", "Test C");
+            assertDeepEqual(settings.companies[0], oldA, "A wurde verändert");
+            assertDeepEqual(settings.companies[1], oldB, "B wurde verändert");
+            settings.activeCompanyId = oldA.id;
+            settings = await test.client.writeSettings(settings);
+            assertEqual(api.activeCompanyProfile(settings).receiptSettings.footerText, "Nur Unternehmen A", "Profilwechsel vermischt Daten");
+            const snapshot = await test.client.exportTenantSnapshot();
+            const encrypted = await backupApi.encryptTenantSnapshot(snapshot, "Neutrale Defaults Testkennwort");
+            const decrypted = await backupApi.decryptTenantSnapshot(encrypted, "Neutrale Defaults Testkennwort");
+            await test.client.restoreTenantSnapshot(decrypted);
+            assertDeepEqual((await test.client.readSettings()).companies, settings.companies, "Backup/Restore änderte Profileinstellungen");
+          }, test.clean);
+        }
+      },
       ...["unchanged", "pending", "create", "edit", "write-error", "completed"].map(action => ({
         name: `ONBOARDING-004B: Leistungsort-Roundtrip ${action}`,
         run: async () => {

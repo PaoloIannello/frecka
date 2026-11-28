@@ -3820,7 +3820,10 @@
     if (existingCodes.has(profileCode)) {
       throw new PersistenceError("RECEIPT_PROFILE_CODE_DUPLICATE", "Dieses Belegkürzel wird bereits von einem anderen Unternehmen verwendet.");
     }
-    const sourceProfile = activeCompanyProfile(current);
+    const installationDefaults = neutralCompanyDefaults;
+    if (!installationDefaults?.receiptSettings || !installationDefaults?.paymentChoices || !installationDefaults?.taxSettings) {
+      throw new PersistenceError("INVALID_DATA", "Die neutralen Unternehmensdefaults sind nicht verfügbar.");
+    }
     const now = stableIso(input.createdAt, new Date().toISOString());
     const companyId = createOpaqueLocalId("company");
     const areaId = createOpaqueLocalId("area");
@@ -3870,16 +3873,16 @@
       },
       taxSettings: {
         status: ["vat", "small-business", "undecided"].includes(input.taxStatus) ? input.taxStatus : "undecided",
-        rates: cloneSafe(sourceProfile.taxSettings.rates),
+        rates: cloneSafe(installationDefaults.taxSettings.rates),
         defaultRate: 19
       },
       receiptSettings: normalizeReceiptSettings({
-        ...cloneSafe(sourceProfile.receiptSettings),
+        ...cloneSafe(installationDefaults.receiptSettings),
         yearPrefix: year,
         nextNumber: 1,
         numbering
-      }, sourceProfile.receiptSettings),
-      paymentChoices: cloneSafe(sourceProfile.paymentChoices),
+      }, installationDefaults.receiptSettings),
+      paymentChoices: cloneSafe(installationDefaults.paymentChoices),
       tseSettings: defaultTseSettings(),
       license: normalizeLicenseReference({
         formatVersion: constants.licenseFormatVersion,
@@ -5303,8 +5306,9 @@
       });
     }
 
-    function writeSettings(record) {
+    function writeSettings(record, catalogRecord = null) {
       let requestedSnapshot;
+      let requestedCatalog = null;
       try {
         requestedSnapshot = stripExcludedData(cloneSerializable(record));
       } catch (error) {
@@ -5319,6 +5323,12 @@
       requestedSnapshot.tenantId = tenantId;
       try {
         requestedSnapshot = normalizeSettingsRecord(requestedSnapshot, requestedSnapshot, tenantId).record;
+        if (catalogRecord !== null) {
+          if (catalogRecord.tenantId !== tenantId || catalogRecord.formatVersion !== constants.catalogFormatVersion) {
+            throw new PersistenceError("INVALID_DATA", "Der zugehörige Katalog besitzt kein gültiges Format oder gehört zu einer anderen Instanz.");
+          }
+          requestedCatalog = normalizeCatalogRecord(catalogRecord, catalogRecord, requestedSnapshot.businessAreas, tenantId).record;
+        }
       } catch (error) {
         return Promise.reject(error);
       }
@@ -5331,7 +5341,11 @@
           let transactionFailure = null;
           let transaction;
           try {
-            transaction = database.transaction([storeName, prescriptionsStoreName, treatmentRecordsStoreName], "readwrite");
+            // Business-area creation may include its catalog in the same commit.
+            // Existing settings-only callers keep their previous transaction contract.
+            const stores = [storeName, prescriptionsStoreName, treatmentRecordsStoreName];
+            if (requestedCatalog) stores.push(catalogStoreName);
+            transaction = database.transaction(stores, "readwrite");
             const store = transaction.objectStore(storeName);
             const readRequest = store.get(tenantId);
             readRequest.onerror = () => {
@@ -5390,6 +5404,30 @@
                 putRequest.onerror = () => {
                   transactionFailure = new PersistenceError("WRITE_FAILED", "Die Einstellungen konnten nicht lokal gespeichert werden.", putRequest.error);
                 };
+                if (requestedCatalog) {
+                  const catalogStore = transaction.objectStore(catalogStoreName);
+                  const catalogRead = catalogStore.get(tenantId);
+                  catalogRead.onerror = () => {
+                    transactionFailure = new PersistenceError("CATALOG_WRITE_FAILED", "Der zugehörige Katalog konnte nicht gespeichert werden.", catalogRead.error);
+                  };
+                  catalogRead.onsuccess = () => {
+                    try {
+                      const existingCatalog = catalogRead.result;
+                      if (existingCatalog && existingCatalog.formatVersion !== constants.catalogFormatVersion) {
+                        throw new PersistenceError("UNSUPPORTED_FORMAT", "Der vorhandene Katalog wurde wegen eines nicht unterstützten Formats nicht überschrieben.");
+                      }
+                      const mergedCatalog = stripExcludedCatalogData(mergePreservingUnknown(existingCatalog, requestedCatalog));
+                      mergedCatalog.updatedAt = writtenRecord.updatedAt;
+                      const catalogPut = catalogStore.put(mergedCatalog);
+                      catalogPut.onerror = () => {
+                        transactionFailure = new PersistenceError("CATALOG_WRITE_FAILED", "Der zugehörige Katalog konnte nicht gespeichert werden.", catalogPut.error);
+                      };
+                    } catch (error) {
+                      transactionFailure = error;
+                      try { transaction.abort(); } catch (_abortError) { reject(transactionFailure); }
+                    }
+                  };
+                }
               } catch (error) {
                 if (settled) return;
                 transactionFailure = error instanceof PersistenceError
@@ -7795,6 +7833,13 @@
     });
   }
 
+  // Capture the existing install defaults before app.js turns PROTOTYPE_DATA
+  // into its mutable runtime projection. Never seed a new profile from it later.
+  const neutralCompanyDefaults = globalThis.PROTOTYPE_DATA ? cloneSafe({
+    receiptSettings: globalThis.PROTOTYPE_DATA.receiptSettings,
+    paymentChoices: globalThis.PROTOTYPE_DATA.paymentChoices,
+    taxSettings: globalThis.PROTOTYPE_DATA.taxSettings
+  }) : null;
   const defaultPersistence = createSettingsPersistence();
   globalThis.FRECKA_PERSISTENCE = Object.freeze({
     ...defaultPersistence,

@@ -978,7 +978,7 @@
     console.error(`[FRECKA] ${operation}: ${error?.code || error?.name || "UNKNOWN"}`);
   }
 
-  async function persistCurrentSettings() {
+  async function persistCurrentSettings(includeCatalog = false) {
     if (!persistence?.snapshotSettings || !persistence?.normalizeSettingsRecord || !persistence?.writeSettings || !defaultSettingsRecord) {
       const error = new Error("Lokale Speicherung ist derzeit nicht verfügbar.");
       error.name = "PersistenceUnavailableError";
@@ -991,8 +991,13 @@
     try {
       const snapshot = currentSettingsSnapshot();
       const normalizedRecord = persistence.normalizeSettingsRecord(snapshot, defaultSettingsRecord, persistence.tenantId).record;
-      const writtenRecord = await persistence.writeSettings(normalizedRecord);
+      const catalogRecord = includeCatalog ? persistence.normalizeCatalogRecord(
+        persistence.snapshotCatalog(data, persistence.tenantId), defaultCatalogRecord,
+        normalizedRecord.businessAreas, persistence.tenantId
+      ).record : null;
+      const writtenRecord = await persistence.writeSettings(normalizedRecord, catalogRecord);
       applySettingsRecord(writtenRecord);
+      if (catalogRecord) applyCatalogRecord(catalogRecord);
       state.settingsStorageNotice = "";
       state.settingsStorageNoticeIsError = false;
       return writtenRecord;
@@ -4242,27 +4247,48 @@
   }
 
   async function addBusinessArea(label, templateKey = null) {
-    const id = `area-${Date.now()}`;
+    if (pendingSettingsWrites) return false;
+    const previousSettings = cloneSettingsValue(currentSettingsRecord);
+    const previousCatalog = cloneSettingsValue({
+      catalog: data.catalog, categories: data.categories,
+      templateImportStatus: data.templateImportStatus
+    });
+    const previousArea = state.activeBusinessArea;
+    const id = `area-${crypto.randomUUID?.() || `${Date.now()}-${Math.random().toString(36).slice(2)}`}`;
     const initialLocation = data.serviceLocations.find(serviceLocationAvailable) ?? null;
     if (initialLocation && !initialLocation.businessAreaIds.includes(id)) initialLocation.businessAreaIds.push(id);
     data.businessAreas.push({ id, companyId: data.companySettings.activeCompanyId, label, visibleName: "", logoMode: "company", logo: null, active: true, isDefault: false, defaultServiceLocationId: initialLocation?.id ?? null, features: { prescriptionDocumentation: false } });
-    if (initialLocation && !initialLocation.businessAreaIds.includes(id)) initialLocation.businessAreaIds.push(id);
     data.catalog[id] = [];
     const importResult = templateKey ? importBusinessTemplate(id, templateKey) : null;
     const message = importResult
       ? `${label} wurde mit ${importResult.itemsAdded} Startereinträgen angelegt. Preise und Steuersätze müssen noch geprüft werden.`
       : `${label} wurde ohne Vorlage angelegt. Name und Standard können jetzt angepasst werden.`;
     try {
-      await persistCurrentSettings();
-      await persistCurrentCatalog();
+      // Both records commit together; a catalog failure aborts settings as well.
+      await persistCurrentSettings(true);
     } catch (error) {
+      applySettingsRecord(previousSettings);
+      replaceSettingsArray(data.categories, previousCatalog.categories);
+      Object.keys(data.catalog).forEach(key => { delete data.catalog[key]; });
+      Object.assign(data.catalog, previousCatalog.catalog);
+      Object.keys(data.templateImportStatus).forEach(key => { delete data.templateImportStatus[key]; });
+      Object.assign(data.templateImportStatus, previousCatalog.templateImportStatus);
+      state.activeBusinessArea = previousArea;
       const errorMessage = `Lokales Speichern fehlgeschlagen: ${persistenceErrorMessage(error)}`;
-      closeBottomSheet();
-      if (state.route === "setup-wizard") {
-        state.setupNotice = errorMessage;
+      state.setupNotice = state.route === "setup-wizard" ? errorMessage : state.setupNotice;
+      state.businessAreaSettingsNotice = errorMessage;
+      if (!bottomSheetBackdrop.hidden) {
+        let notice = bottomSheetContent.querySelector(".settings-save-notice");
+        if (!notice) {
+          notice = document.createElement("p");
+          notice.className = "settings-save-notice is-error";
+          notice.setAttribute("role", "alert");
+          bottomSheetContent.prepend(notice);
+        }
+        notice.textContent = errorMessage;
+      } else if (state.route === "setup-wizard") {
         renderSetupWizard();
       } else {
-        state.businessAreaSettingsNotice = errorMessage;
         renderBusinessAreaSettings();
       }
       return false;
