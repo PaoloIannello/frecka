@@ -4953,7 +4953,134 @@
       };
       return () => { prototype.transaction = original; };
     }
+    function freezeSetupClock(frame, timestamp) {
+      const OriginalDate = frame.contentWindow.Date;
+      const fixedTime = OriginalDate.parse(timestamp);
+      frame.contentWindow.Date = class extends OriginalDate {
+        constructor(...args) { super(...(args.length ? args : [fixedTime])); }
+        static now() { return fixedTime; }
+      };
+      return () => { frame.contentWindow.Date = OriginalDate; };
+    }
     return [
+      ...["not-started", "started"].flatMap(status => ["settings", "home"].map(route => ({
+        name: `ONBOARDING F2: Start-Schreibfehler und Retry ${status}/${route}, Status und Schritt erhalten`,
+        run: async () => {
+          const test = await fixture(`start-rollback-${status}-${route}`, "first", status, route === "settings" ? 320 : 390);
+          let restoreWrite = () => {};
+          await runWithCleanup(async () => {
+            let frame = test.frame;
+            let expectedStep = 1;
+            if (status === "started" && route === "settings") {
+              await test.start(); await test.step(2); await test.step(3);
+              test.doc().querySelector("[data-setup-cancel]").click();
+              await waitFor(() => test.doc().querySelector('.settings-overview'));
+              expectedStep = 3;
+            }
+            if (route === "home") frame = await test.open("home");
+            const doc = () => frame.contentDocument;
+            const before = await test.client.exportTenantSnapshot();
+            const runtimeBefore = clone(frame.contentWindow.PROTOTYPE_DATA);
+            restoreWrite = failNextSettingsWrite(frame);
+            doc().querySelector('[data-action="setup-start"]').click();
+            await waitFor(() => doc().querySelector('.settings-save-notice.is-error'));
+            restoreWrite();
+            assert(!doc().querySelector('#setupWizardForm'), "Fehlgeschlagener Start öffnete den Assistenten");
+            assertEqual(frame.contentWindow.location.hash, `#/${route}`, "Fehlgeschlagener Start wechselte die Route");
+            assertEqual(doc().activeElement, doc().querySelector('.settings-save-notice.is-error'), "Fehlerhinweis erhielt keinen Fokus");
+            assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Fehlgeschlagener Start änderte persistierte Daten");
+            assertDeepEqual(frame.contentWindow.PROTOTYPE_DATA, runtimeBefore, "Fehlgeschlagener Start änderte Laufzeitdaten");
+            if (route === "settings") assertEqual(doc().querySelector('.setup-restart').textContent, status === "started" ? "Ersteinrichtung fortsetzen" : "Ersteinrichtung starten", "Laufzeitstatus weicht vom bestätigten Status ab");
+            const reloaded = await test.open(route);
+            assertEqual(api.activeCompanyProfile(await test.client.readSettings()).setup.status, status, "Reload veränderte Setupstatus");
+            assert(!reloaded.contentDocument.querySelector('#setupWizardForm'), "Reload öffnete einen nicht gespeicherten Start");
+            doc().querySelector('[data-action="setup-start"]').click();
+            await waitFor(() => doc().querySelector(`#setupWizardForm[data-setup-step="${expectedStep}"]`));
+            const after = await test.client.readSettings();
+            assertEqual(api.activeCompanyProfile(after).setup.status, "started", "Retry speicherte started nicht");
+            assertDeepEqual(numbering(after), numbering(before.stores.settings), "Start verbrauchte Nummern");
+            assert(!doc().querySelector('.settings-save-notice.is-error'), "Retry behielt alte Fehlermeldung");
+          }, async () => { restoreWrite(); await test.clean(); });
+        }
+      }))),
+      ...["legacy", "first", "extra"].flatMap(kind => ["2030", "2031"].map(year => ({
+        name: `ONBOARDING F3: Vorschau entspricht echtem Abschluss ${kind}/${year}, ohne Reservierung`,
+        run: async () => {
+          const test = await fixture(`preview-commit-${kind}-${year}`, kind, "started", kind === "extra" ? 320 : 390);
+          let restoreClock = () => {};
+          await runWithCleanup(async () => {
+            await test.start();
+            const timestamp = `${year}-01-02T12:00:00.000Z`;
+            restoreClock = freezeSetupClock(test.frame, timestamp);
+            for (let step = 2; step <= 5; step += 1) await test.step(step);
+            const before = await test.client.exportTenantSnapshot();
+            const profile = api.activeCompanyProfile(before.stores.settings);
+            assertEqual(profile.receiptSettings.numbering.displayYear, "2030", "Fixture verdeckt den alten Jahresstand");
+            const preview = test.doc().querySelector('.receipt-number-preview strong').textContent;
+            const prefix = kind === "legacy" ? "" : `${profile.receiptSettings.numbering.profileCode}-`;
+            const sequence = year === "2031" || kind === "extra" ? 1 : 77;
+            assertEqual(preview, `${prefix}${year}-${String(sequence).padStart(6, "0")}`, "Vorschau verwendet nicht das fachliche Jahr");
+            // Re-render, summary and test preview must not reserve a number.
+            for (let step = 6; step <= 9; step += 1) await test.step(step);
+            test.doc().querySelector('[data-setup-tse]').click();
+            await waitFor(() => test.doc().querySelector('[data-setup-step="10"]'));
+            assertEqual(test.doc().querySelector('[data-setup-jump="5"]').closest('article').querySelector('strong').textContent, preview, "Zusammenfassung weicht ab");
+            await test.step(11);
+            test.doc().querySelector('[data-setup-test]').click();
+            await waitFor(() => test.doc().querySelector('.setup-test-receipt'));
+            let settings = await test.client.readSettings();
+            assertDeepEqual(numbering(settings), numbering(before.stores.settings), "Vorschau reservierte Nummern");
+            assertDeepEqual((await test.client.readReceipts()).receipts, before.stores.receipts.receipts, "Vorschau änderte historische Belege");
+            if (kind === "extra") settings = await test.client.writeSettings(api.setCompanyBetaProductiveTest(settings, settings.activeCompanyId, true, "BETA-PREVIEW-005"));
+            const area = settings.businessAreas.find(entry => entry.companyId === settings.activeCompanyId && entry.isDefault);
+            const location = settings.serviceLocations.find(entry => entry.id === area.defaultServiceLocationId);
+            const draft = receiptDraftFixture(`preview-commit-${kind}-${year}`, {
+              companyId: settings.activeCompanyId, date: `02.01.${year}`, completedAt: timestamp,
+              createdAt: timestamp, updatedAt: timestamp, sortKey: timestamp,
+              businessAreaId: area.id, businessAreaSnapshot: clone(area),
+              serviceLocationId: location.id, serviceLocationSnapshot: clone(location),
+              companySnapshot: clone(api.activeCompanyProfile(settings).company)
+            });
+            const committed = await test.client.commitReceipt(draft, settings, await test.client.readReceipts());
+            assertEqual(committed.receipt.number, preview, "Tatsächlicher Abschluss weicht von Vorschau ab");
+            const persisted = await test.client.readReceipts();
+            for (const old of before.stores.receipts.receipts) assertDeepEqual(persisted.receipts.find(entry => entry.id === old.id), old, "Historischer Beleg verändert");
+            assertEqual(api.activeCompanyProfile(await test.client.readSettings()).receiptSettings.numbering.nextSequences.receipt[year], sequence + 1, "Abschluss erhöhte Zähler nicht genau einmal");
+          }, async () => { restoreClock(); await test.clean(); });
+        }
+      }))),
+      {
+        name: "ONBOARDING F3: Zähleruntergrenze, höchste Nummer, Kollision, Fachdatum und Erschöpfung ohne Mutation",
+        run: async () => {
+          const test = await fixture("preview-boundaries", "extra");
+          await runWithCleanup(async () => {
+            const settings = await test.client.readSettings();
+            const profile = settings.companies[0];
+            const original = clone(settings);
+            const receipts = await test.client.readReceipts();
+            const oldReceipts = clone(receipts);
+            const timestamp = "2031-01-01T00:30:00.000Z";
+            assertEqual(api.previewReceiptNumber(settings, profile.id, "receipt", timestamp, receipts, "31.12.2030").number, "FR-2030-000077", "Fachdatum verlor Vorrang vor UTC-Jahr");
+            assertEqual(api.previewReceiptNumber(settings, profile.id, "receipt", timestamp, receipts, "2030-12-31").year, "2030", "ISO-Fachdatum falsch");
+            assertEqual(api.previewReceiptNumber(settings, profile.id, "receipt", timestamp, receipts).number, "FR-2031-000001", "Abschlussjahr ohne Fachdatum falsch");
+            assertEqual(api.previewReceiptNumber(settings, profile.id, "cancellation", timestamp, receipts).number, "FR-ST-2031-000101", "Stornokreis verändert");
+            assertEqual(api.previewReceiptNumber(settings, profile.id, "credit", timestamp, receipts).number, "FR-GS-2031-000101", "Gutschriftkreis verändert");
+            assertDeepEqual(settings, original, "Reine Vorschau änderte Settings");
+            assertDeepEqual(receipts, oldReceipts, "Reine Vorschau änderte Belege");
+            const occupied = clone(receipts);
+            occupied.receipts.push({ companyId: profile.id, receiptType: "receipt", number: "FR-2031-000090" },
+              { companyId: settings.companies[1].id, receiptType: "receipt", number: "FR-2031-000091" });
+            assertEqual(api.previewReceiptNumber(settings, profile.id, "receipt", timestamp, occupied).number, "FR-2031-000092", "Höchste Nummer oder globale Kollision ignoriert");
+            profile.receiptSettings.numbering.startSequences.receipt = 25;
+            assertEqual(api.previewReceiptNumber(settings, profile.id, "receipt", timestamp, receipts).number, "FR-2031-000025", "Explizite Startsequenz ignoriert");
+            profile.receiptSettings.numbering.nextSequences.receipt["2031"] = 1000000;
+            const exhausted = clone(settings);
+            assertThrows(() => api.previewReceiptNumber(settings, profile.id, "receipt", timestamp, receipts), "RECEIPT_NUMBERING_EXHAUSTED", "Erschöpfter Nummernkreis");
+            assertDeepEqual(settings, exhausted, "Fehlgeschlagene Vorschau mutierte Settings");
+            assertDeepEqual((await test.client.exportTenantSnapshot()).stores, test.before.stores, "Vorschau schrieb Daten");
+          }, test.clean);
+        }
+      },
       ...["custom", "hair"].flatMap(template => ["success", "settings", "catalog"].map(failure => ({
         name: `ONBOARDING-005A F1-01–10: atomare Bereichsanlage ${template}/${failure}, Rollback, Reload und Retry`,
         run: async () => {
@@ -5167,17 +5294,20 @@
           });
           await runWithCleanup(async () => {
             await test.start();
-            for (let next = 2; next <= 5; next += 1) await test.step(next);
-            const before = await test.client.readSettings();
-            const preview = test.doc().querySelector(".receipt-number-preview strong").textContent;
-            const profile = api.activeCompanyProfile(before);
-            if (kind === "year-change") assertEqual(preview, "FR-2031-000001", "Neuer Jahresstand falsch");
-            assertEqual(preview.startsWith(`${profile.receiptSettings.numbering.profileCode}-`), kind !== "legacy", "Profilkürzel falsch");
-            for (let next = 6; next <= 9; next += 1) await test.step(next);
-            test.doc().querySelector("[data-setup-tse]").click();
-            await waitFor(() => test.doc().querySelector('[data-setup-step="10"]'));
-            assertEqual(test.doc().querySelector('[data-setup-jump="5"]').closest("article").querySelector("strong").textContent, preview, "Zusammenfassung zeigt andere Nummer");
-            assertDeepEqual(numbering(await test.client.readSettings()), numbering(before), "Vorschau verbrauchte Nummer");
+            const restoreClock = kind === "year-change" ? freezeSetupClock(test.frame, "2031-01-02T12:00:00.000Z") : () => {};
+            try {
+              for (let next = 2; next <= 5; next += 1) await test.step(next);
+              const before = await test.client.readSettings();
+              const preview = test.doc().querySelector(".receipt-number-preview strong").textContent;
+              const profile = api.activeCompanyProfile(before);
+              if (kind === "year-change") assertEqual(preview, "FR-2031-000001", "Neuer Jahresstand falsch");
+              assertEqual(preview.startsWith(`${profile.receiptSettings.numbering.profileCode}-`), kind !== "legacy", "Profilkürzel falsch");
+              for (let next = 6; next <= 9; next += 1) await test.step(next);
+              test.doc().querySelector("[data-setup-tse]").click();
+              await waitFor(() => test.doc().querySelector('[data-setup-step="10"]'));
+              assertEqual(test.doc().querySelector('[data-setup-jump="5"]').closest("article").querySelector("strong").textContent, preview, "Zusammenfassung zeigt andere Nummer");
+              assertDeepEqual(numbering(await test.client.readSettings()), numbering(before), "Vorschau verbrauchte Nummer");
+            } finally { restoreClock(); }
           }, test.clean);
         }
       })),

@@ -687,6 +687,41 @@
     return `${codePart}${typePart}${year}-${String(sequence).padStart(6, "0")}`;
   }
 
+  // Shared, read-only candidate calculation. Only allocateReceiptNumber advances
+  // counters, inside the existing receipt commit transaction.
+  function previewReceiptNumber(settings, companyId, type, completedAt, currentReceipts, businessDate = "") {
+    const profile = companyProfileById(settings, companyId);
+    if (!profile) {
+      throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Der Nummernkreis gehört zu einem unbekannten Unternehmensprofil.");
+    }
+    const numbering = normalizeReceiptSettings(profile.receiptSettings, profile.receiptSettings).numbering;
+    if (numbering.mode === "profile" && !receiptProfileCodePattern.test(numbering.profileCode)) {
+      throw new PersistenceError("RECEIPT_PROFILE_CODE_REQUIRED", "Vor dem Belegabschluss muss ein gültiges Profilkürzel festgelegt werden.");
+    }
+    const year = receiptNumberYear(completedAt, businessDate);
+    const pattern = receiptNumberPattern(numbering, type, year);
+    const highestPersisted = currentReceipts.receipts.reduce((highest, receipt) => {
+      if (receipt.companyId !== companyId || receipt.receiptType !== type) return highest;
+      const match = String(receipt.number || "").match(pattern);
+      return match ? Math.max(highest, Number(match[1])) : highest;
+    }, 0);
+    const configuredNext = numbering.nextSequences[type]?.[year] || numbering.startSequences[type];
+    let sequence = Math.max(numbering.startSequences[type], configuredNext, highestPersisted + 1);
+    const usedNumbers = new Set(currentReceipts.receipts.map(receipt => receipt.number));
+    if (sequence > 999999) {
+      throw new PersistenceError("RECEIPT_NUMBERING_EXHAUSTED", "Der Nummernkreis für dieses Jahr ist ausgeschöpft.");
+    }
+    let number = formatReceiptNumber(numbering, type, year, sequence);
+    while (usedNumbers.has(number)) {
+      sequence += 1;
+      if (sequence > 999999) {
+        throw new PersistenceError("RECEIPT_NUMBERING_EXHAUSTED", "Der Nummernkreis für dieses Jahr ist ausgeschöpft.");
+      }
+      number = formatReceiptNumber(numbering, type, year, sequence);
+    }
+    return { number, sequence, year };
+  }
+
   function companyProfileForBusinessArea(settings, businessAreaId) {
     const areaId = nullableStringId(businessAreaId);
     const area = (Array.isArray(settings?.businessAreas) ? settings.businessAreas : [])
@@ -6553,36 +6588,11 @@
     }
 
     function allocateReceiptNumber(settings, companyId, type, completedAt, currentReceipts, businessDate = "") {
+      const candidate = previewReceiptNumber(settings, companyId, type, completedAt, currentReceipts, businessDate);
       const profile = companyProfileById(settings, companyId);
-      if (!profile) {
-        throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Der Nummernkreis gehört zu einem unbekannten Unternehmensprofil.");
-      }
       profile.receiptSettings = normalizeReceiptSettings(profile.receiptSettings, profile.receiptSettings);
       const numbering = profile.receiptSettings.numbering;
-      if (numbering.mode === "profile" && !receiptProfileCodePattern.test(numbering.profileCode)) {
-        throw new PersistenceError("RECEIPT_PROFILE_CODE_REQUIRED", "Vor dem Belegabschluss muss ein gültiges Profilkürzel festgelegt werden.");
-      }
-      const year = receiptNumberYear(completedAt, businessDate);
-      const pattern = receiptNumberPattern(numbering, type, year);
-      const highestPersisted = currentReceipts.receipts.reduce((highest, receipt) => {
-        if (receipt.companyId !== companyId || receipt.receiptType !== type) return highest;
-        const match = String(receipt.number || "").match(pattern);
-        return match ? Math.max(highest, Number(match[1])) : highest;
-      }, 0);
-      const configuredNext = numbering.nextSequences[type]?.[year] || numbering.startSequences[type];
-      let sequence = Math.max(numbering.startSequences[type], configuredNext, highestPersisted + 1);
-      const usedNumbers = new Set(currentReceipts.receipts.map(receipt => receipt.number));
-      if (sequence > 999999) {
-        throw new PersistenceError("RECEIPT_NUMBERING_EXHAUSTED", "Der Nummernkreis für dieses Jahr ist ausgeschöpft.");
-      }
-      let receiptNumber = formatReceiptNumber(numbering, type, year, sequence);
-      while (usedNumbers.has(receiptNumber)) {
-        sequence += 1;
-        if (sequence > 999999) {
-          throw new PersistenceError("RECEIPT_NUMBERING_EXHAUSTED", "Der Nummernkreis für dieses Jahr ist ausgeschöpft.");
-        }
-        receiptNumber = formatReceiptNumber(numbering, type, year, sequence);
-      }
+      const { number: receiptNumber, sequence, year } = candidate;
       numbering.nextSequences[type][year] = sequence + 1;
       numbering.displayYear = year;
       profile.receiptSettings.yearPrefix = year;
@@ -7849,6 +7859,7 @@
     mergeActiveCompanySettings,
     createCompanyProfileSettings,
     normalizeReceiptProfileCode,
+    previewReceiptNumber,
     companyProductiveStatus,
     assertCompanyProductive,
     betaProductiveTestBuildAllowed,

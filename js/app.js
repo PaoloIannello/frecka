@@ -4765,11 +4765,14 @@
   }
 
   function setupReceiptNumberPreview() {
-    const receipt = data.receiptSettings;
-    const numbering = receipt.numbering || {};
-    const year = numbering.displayYear || receipt.yearPrefix;
-    const next = numbering.nextSequences?.receipt?.[year] || receipt.nextNumber;
-    return `${numbering.mode === "profile" ? `${numbering.profileCode}-` : ""}${year}-${String(next).padStart(6, "0")}`;
+    try {
+      const now = new Date();
+      const businessDate = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }).format(now);
+      return persistence.previewReceiptNumber(currentSettingsSnapshot(), activeCompanyId(), "receipt",
+        now.toISOString(), { receipts: data.receipts }, businessDate).number;
+    } catch (error) {
+      return error.userMessage || "Die nächste Belegnummer kann derzeit nicht angezeigt werden.";
+    }
   }
 
   function setupStepContent() {
@@ -8247,6 +8250,14 @@
       return;
     }
     if (action === "setup-start") {
+      if (pendingSettingsWrites || setupSaving) return;
+      const previousSettings = cloneSettingsValue(currentSettingsRecord);
+      const previousSetup = {
+        setupStep: state.setupStep,
+        setupNotice: state.setupNotice,
+        setupTestPreviewVisible: state.setupTestPreviewVisible,
+        setupFirstStartVisible: state.setupFirstStartVisible
+      };
       if (state.setup.status !== "started") state.setupStep = 1;
       state.setup.status = "started";
       state.setupNotice = "";
@@ -8255,7 +8266,15 @@
       try {
         await persistCurrentSettings();
       } catch (error) {
-        state.setupNotice = `Lokales Speichern fehlgeschlagen: ${persistenceErrorMessage(error)}`;
+        applySettingsRecord(previousSettings);
+        Object.assign(state, previousSetup);
+        state.settingsStorageNotice = `Lokales Speichern fehlgeschlagen: ${persistenceErrorMessage(error)}`;
+        state.settingsStorageNoticeIsError = true;
+        renderRoute(false);
+        const notice = mainContent.querySelector(".settings-save-notice.is-error");
+        notice?.setAttribute("tabindex", "-1");
+        notice?.focus({ preventScroll: true });
+        return;
       }
       navigate("setup-wizard");
       return;
