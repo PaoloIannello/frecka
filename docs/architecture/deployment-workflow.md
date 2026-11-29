@@ -1,6 +1,6 @@
 # FRECKA: Vollständiger Deployment- und Release-Workflow
 
-Stand: 2. September 2026
+Stand: 29. November 2026
 
 Geltungsbereich: Entwicklung im einzigen Master-Repository, lokaler automatisierter Beta-Release und weiterhin manuelle Web-Station-/Produktivfreigabe
 
@@ -754,7 +754,7 @@ Diese Entscheidungen werden nicht geraten. Sie blockieren keine lokale Entwicklu
 
 ## 18. Verbindliche Begleitdokumente
 
-Aktueller Release-Prep: `0.11.14 / BETA-PREVIEW-005` bündelt 004D/005; Freigabenachweis `docs/releases/0.11.14.md`. Asset-Key `betapreview005-1`, App-Shell-Cache `frecka-app-shell-0.11.14-betapreview005-1`, Schema 9. Release-ID ausschließlich aus dem späteren echten Release-Commit ableiten. Dieser Vorbereitungsschritt erzeugt weder Tag noch Artefakt oder Upload; reale Geräteabnahme und Web-Station-Umschaltung bleiben separate Gates.
+Aktueller Release-Prep: `0.11.15 / BETA-PREVIEW-006` bündelt die geprüften CSV-Beschriftungs- und Onboarding-Korrekturen seit 0.11.14; Freigabenachweis `docs/releases/0.11.15.md`. Asset-Key `betapreview006-1`, App-Shell-Cache `frecka-app-shell-0.11.15-betapreview006-1`, Schema 9. Die kontrollierte Beta-Allowlist erhält nur die exakte neue Buildkennung. Release-ID ausschließlich aus dem späteren echten Release-Commit ableiten. Diese Vorbereitung erzeugt weder Commit, Tag noch Artefakt oder Upload; reale Geräteabnahme und Web-Station-Umschaltung bleiben separate Gates.
 
 - `docs/architecture/FRECKA_Infrastructure_Blueprint_V1.0.md`;
 - `docs/architecture/deployment-synology.md`;

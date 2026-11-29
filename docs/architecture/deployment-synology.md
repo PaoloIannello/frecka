@@ -1,8 +1,8 @@
 # FRECKA: Deployment- und Infrastrukturkonzept für Synology Web Station
 
-Stand: 28. September 2026
+Stand: 29. November 2026
 
-Geltungsbereich: historische Beta-Stände bis `0.11.13` / `BETA-PREVIEW-004`, vorbereiteter Belegübersicht-Betatest `0.11.14` / `BETA-PREVIEW-005` und lokaler automatisierter Beta-Release
+Geltungsbereich: historische Beta-Stände bis `0.11.14` / `BETA-PREVIEW-005`, vorbereitete Onboarding-Beta `0.11.15` / `BETA-PREVIEW-006` und lokaler automatisierter Beta-Release
 
 Der verbindliche Infrastrukturrahmen steht in `docs/architecture/FRECKA_Infrastructure_Blueprint_V1.0.md`. Dieses Dokument konkretisiert ausschließlich die statische Laufzeitmenge und ihre spätere Zuordnung zu Synology Web Station.
 
@@ -262,6 +262,10 @@ Das veröffentlichte Release `0.11.9-2d6b2d4` ergänzt ausschließlich PODOLOGY-
 Der nachfolgende vorbereitete Stand 0.11.14 / BETA-PREVIEW-005 bündelt 004D/005 auf Schema 9, verwendet `betapreview005-1` und `frecka-app-shell-0.11.14-betapreview005-1` und ergänzt exakt die neue Buildkennung in der Beta-Allowlist. Freigabenachweis: `docs/releases/0.11.14.md`. Zielpfade und Deploymentlogik bleiben unverändert; Release-ID und Artefakt entstehen erst aus einem späteren freigegebenen Release-Commit. Web Station, Geräteabnahme und Produktion bleiben manuelle Gates.
 
 0.11.13 ergänzt auf Basis von 0.11.12 ausschließlich MULTI-COMPANY-004C. Der Home-Switcher verwendet für Unternehmen den kanonischen persistierenden Profilwechsel samt Draft-Schutz und für Geschäftsbereiche den vorhandenen Laufzeitzustand. Die lokale Testfreigabe bleibt auf die einzeln benannten Builds `BETA-PREVIEW-002`, `BETA-PREVIEW-003` und `BETA-PREVIEW-004` begrenzt. Schema, Stores, Lizenzruntime, Nummernkreise und Ausgabeformate bleiben unverändert. Die strukturierte technische Freigabe steht in `docs/releases/0.11.13.md`. Tag, Artefakt, Upload, Web-Station-Umschaltung, Geräteabnahme und Produktion bleiben separate Gates.
+
+### 2.25 Vorbereitete Onboarding-Beta 0.11.15
+
+0.11.15 / BETA-PREVIEW-006 führt den getaggten Stand 0.11.14 fort und bündelt MULTI-COMPANY-007 sowie die geprüften Onboarding-Korrekturen bis ONBOARDING-005A und F2/F3. Der Asset-Key lautet `betapreview006-1`, der App-Shell-Cache `frecka-app-shell-0.11.15-betapreview006-1`; Schema 9 bleibt unverändert. Die zentrale Beta-Allowlist erhält nach ausdrücklicher Freigabe ausschließlich `BETA-PREVIEW-006`, ohne Änderung von Lizenzreferenz, Runtime oder portablen Formaten. Der technische Nachweis steht in `docs/releases/0.11.15.md`. Der tatsächlich live ausgelieferte Beta-Stand wird daraus nicht abgeleitet. Release-ID, Artefakt und Upload entstehen erst in einem späteren freigegebenen Schritt; Zielpfade, Deploymentlogik und manuelle Web-Station-/Gerätegates bleiben unverändert.
 
 ## 3. Abgeleitete Deployment-Prinzipien
 

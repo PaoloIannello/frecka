@@ -3816,12 +3816,15 @@
   }
 
   function buildMultiCompanyBetaTestTests(context) {
-    const betaBuild = "BETA-PREVIEW-005";
+    const betaBuild = "BETA-PREVIEW-006";
     const priorBetaBuild = "BETA-PREVIEW-003";
     const originalBetaBuild = "BETA-PREVIEW-002";
-    const nonBetaBuild = "RELEASE-0.11.14";
+    const nonBetaBuild = "RELEASE-0.11.15";
     const disallowedBuilds = Object.freeze([
-      "BETA-PREVIEW-006",
+      "BETA-PREVIEW-007",
+      "BETA-PREVIEW-006-DEV",
+      "BETA-PREVIEW-006-TEST",
+      "beta-preview-006",
       nonBetaBuild,
       "PRODUCTION",
       "",
@@ -4167,7 +4170,12 @@
             "Profil 1 wurde durch das Beta-Gate verändert");
           assertEqual(blocked.code, "activation_required", "Zusatzprofil verlor den echten Aktivierungsstatus");
           assert(!blocked.productive && blocked.betaProductiveTestAvailable, "Zusatzprofil ist ohne explizite Freigabe produktiv");
-          assert(api.betaProductiveTestBuildAllowed(betaBuild), "BETA-PREVIEW-005 fehlt in der expliziten Allowlist");
+          assert(api.betaProductiveTestBuildAllowed(betaBuild), "BETA-PREVIEW-006 fehlt in der expliziten Allowlist");
+          assertDeepEqual(api.constants.betaProductiveTestBuilds,
+            ["BETA-PREVIEW-002", "BETA-PREVIEW-003", "BETA-PREVIEW-004", "BETA-PREVIEW-005", "BETA-PREVIEW-006"],
+            "Beta-Allowlist wurde über die freigegebene exakte Ergänzung hinaus verändert");
+          assert(api.betaProductiveTestBuildAllowed("BETA-PREVIEW-005"), "Bestehende BETA-PREVIEW-005-Freigabe ging verloren");
+          assert(api.companyProductiveStatus(api.setCompanyBetaProductiveTest(settings, additional.id, true, "BETA-PREVIEW-005"), additional.id, "BETA-PREVIEW-005").productive, "Bestehender Beta-005-Modus ging verloren");
           assert(api.betaProductiveTestBuildAllowed("BETA-PREVIEW-004"), "Bestehende BETA-PREVIEW-004-Freigabe ging verloren");
           assert(api.companyProductiveStatus(api.setCompanyBetaProductiveTest(settings, additional.id, true, "BETA-PREVIEW-004"), additional.id, "BETA-PREVIEW-004").productive, "Bestehender Beta-004-Modus ging verloren");
           assert(api.betaProductiveTestBuildAllowed(priorBetaBuild), "BETA-PREVIEW-003 ging aus dem bestehenden Testvertrag verloren");
@@ -4405,7 +4413,7 @@
             "Reload verlor die lokale Beta-Testfreigabe");
           assert((await source.readReceipts()).receipts.some(receipt => receipt.id === committed.receipt.id),
             "Reload verlor den Beta-Profilbeleg");
-          const snapshot = await source.exportTenantSnapshot({ appVersion: "0.11.14", appBuild: betaBuild });
+          const snapshot = await source.exportTenantSnapshot({ appVersion: "0.11.15", appBuild: betaBuild });
           const serialized = JSON.stringify(snapshot);
           assert(!serialized.includes("betaProductiveTest"), "Portable Sicherung enthält die lokale Beta-Testfreigabe");
           const encrypted = await backupApi.encryptTenantSnapshot(snapshot, "Beta-Test-Sicherungskennwort 2030");
@@ -5031,7 +5039,7 @@
             let settings = await test.client.readSettings();
             assertDeepEqual(numbering(settings), numbering(before.stores.settings), "Vorschau reservierte Nummern");
             assertDeepEqual((await test.client.readReceipts()).receipts, before.stores.receipts.receipts, "Vorschau änderte historische Belege");
-            if (kind === "extra") settings = await test.client.writeSettings(api.setCompanyBetaProductiveTest(settings, settings.activeCompanyId, true, "BETA-PREVIEW-005"));
+            if (kind === "extra") settings = await test.client.writeSettings(api.setCompanyBetaProductiveTest(settings, settings.activeCompanyId, true, "BETA-PREVIEW-006"));
             const area = settings.businessAreas.find(entry => entry.companyId === settings.activeCompanyId && entry.isDefault);
             const location = settings.serviceLocations.find(entry => entry.id === area.defaultServiceLocationId);
             const draft = receiptDraftFixture(`preview-commit-${kind}-${year}`, {
@@ -7243,7 +7251,7 @@
           ["is-share", "is-menu", "is-home", "is-app", "is-confirm"].forEach(icon => assert(css.includes(icon), `Lokales Piktogramm fehlt: ${icon}`));
           assert(css.includes("@media(max-width:390px)") && css.includes("@media(max-width:350px)"), "Mobile Installationsdarstellung ist nicht abgesichert");
           assert(!index.includes('data-route="installation"'), "Installationshilfe wurde fälschlich zur Hauptnavigation hinzugefügt");
-          assert(worker.includes('\"./js/app.js?v=betapreview005-1\"') && worker.includes('\"./styles.css?v=betapreview005-1\"'), "Installationshilfe ist nicht Bestandteil der vorhandenen App-Shell-Dateien");
+          assert(worker.includes('\"./js/app.js?v=betapreview006-1\"') && worker.includes('\"./styles.css?v=betapreview006-1\"'), "Installationshilfe ist nicht Bestandteil der vorhandenen App-Shell-Dateien");
 
           const measureInstallationLayout = width => new Promise((resolve, reject) => {
             const frame = document.createElement("iframe");
@@ -7302,7 +7310,7 @@
           const css = await cssResponse.text();
           const index = await indexResponse.text();
           assert(index.includes('content="width=device-width, initial-scale=1, viewport-fit=cover"'), "Mobiler Viewport-Vertrag fehlt");
-          assert(index.includes('href="styles.css?v=betapreview005-1"'), "Die weiterhin wirksamen ANDROID-001-Styles fehlen im aktuellen Cache-Schlüssel");
+          assert(index.includes('href="styles.css?v=betapreview006-1"'), "Die weiterhin wirksamen ANDROID-001-Styles fehlen im aktuellen Cache-Schlüssel");
           assert(!css.includes("text-size-adjust") && !css.includes("font-size: 16px !important"), "Browserpräferenz wird aggressiv überschrieben");
           ["renderHome", "renderSettings", "renderReceiptDetail", "renderReceiptPreview"].forEach(renderer => {
             assert(appSource.includes(`function ${renderer}(`), `Produktive Ansicht fehlt: ${renderer}`);

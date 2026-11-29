@@ -1,6 +1,6 @@
 window.PROTOTYPE_DATA = Object.freeze({
-  version: "0.11.14",
-  build: "BETA-PREVIEW-005",
+  version: "0.11.15",
+  build: "BETA-PREVIEW-006",
   companySettings: { activeCompanyId: "company_c41d74e8" },
   users: [
     {
