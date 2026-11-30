@@ -41,6 +41,8 @@ BRANDING-002 löst Bilddaten ausschließlich für das flüchtige Dokumentmodell 
 
 ## Belegmodell
 
+COMPLIANCE-003 ergänzt für neue normale B2C-Belege den beim Abschluss festgelegten Rechnungs-/Leistungskontext. Die lokale Ausgabe unterscheidet Rechnung und Kleinbetragsrechnung, übernimmt das Leistungsdatum beziehungsweise den Zeitraum aus dem Rechnungssnapshot und zeigt bei vollständigen Rechnungen die gespeicherten Nettobeträge je Steuersatz. Der Kleinunternehmerhinweis kommt aus dem Steuersnapshot; beide Pflichttexte sind unabhängig vom frei wählbaren Fußtext. Keine nachträgliche Klassifizierung oder Berechnung von Altbelegen. Öffentliche Links bleiben datensparsame Belegansichten ohne Steuerkennungen; bei vollständigen Rechnungen wird diese Verkürzung ausdrücklich angezeigt. Ein aus der Public-Ansicht erzeugtes PDF ersetzt daher nicht das vollständige Rechnungs-PDF des Ausstellers. Kein strukturiertes E-Rechnungsformat und keine B2B-/B2G-Zusage. Details: [COMPLIANCE-003](compliance-v1.md#compliance-003--b2c-rechnungsangaben).
+
 Das Belegmodell übernimmt ausschließlich gespeicherte Geschäftswerte und Snapshots:
 
 - stabile ID, Belegnummer und Belegart;

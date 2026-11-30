@@ -286,6 +286,8 @@
     if (receipt.receiptKind === "voucher-sale") return { code: "voucher-sale", label: "Gutscheinverkauf", title: "Verkaufsbeleg" };
     if (receipt.type === "credit" || receipt.receiptType === "credit") return { code: "credit", label: "Gutschrift", title: "Gutschrift" };
     if (receipt.type === "cancellation" || receipt.receiptType === "cancellation") return { code: "cancellation", label: "Stornobeleg", title: "Stornobeleg" };
+    if (receipt.invoiceSnapshot?.kind === "invoice") return { code: "receipt", label: "Rechnung", title: "Rechnung" };
+    if (receipt.invoiceSnapshot?.kind === "small-amount") return { code: "receipt", label: "Kleinbetragsrechnung", title: "Kleinbetragsrechnung" };
     return { code: "receipt", label: "Beleg", title: "Digitaler Beleg" };
   }
 
@@ -365,8 +367,33 @@
       taxCents: centsFrom(position.taxCents, position.taxAmount),
       taxRate: numberValue(position.taxRate)
     }));
-    const sourceTaxes = Array.isArray(receipt.taxBreakdown) ? receipt.taxBreakdown : Array.isArray(receipt.taxGroups) ? receipt.taxGroups : [];
+    if (receipt.taxSnapshot?.status === "small-business"
+      && (centsFrom(receipt.taxTotalCents, receipt.taxTotal) !== 0 || positions.some(position => position.taxCents !== 0))) {
+      throw new DocumentError("DOCUMENT_TAX_CONFLICT", "Der Kleinunternehmerbeleg enthält widersprüchliche Steuerbeträge.");
+    }
+    const sourceTaxes = receipt.taxSnapshot?.status === "small-business"
+      ? []
+      : Array.isArray(receipt.taxBreakdown) ? receipt.taxBreakdown : Array.isArray(receipt.taxGroups) ? receipt.taxGroups : [];
     const kind = receiptKind(receipt);
+    const requiredTexts = [];
+    if (receipt.taxSnapshot?.status === "small-business") {
+      requiredTexts.push(trimmed(receipt.taxSnapshot.notice) || "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG.");
+    }
+    if (receipt.invoiceSnapshot) {
+      const { serviceFrom, serviceTo } = receipt.invoiceSnapshot;
+      if (!/^\d{4}-\d{2}-\d{2}$/u.test(serviceFrom || "") || !/^\d{4}-\d{2}-\d{2}$/u.test(serviceTo || "")) {
+        throw new DocumentError("DOCUMENT_INVOICE_INVALID", "Die gespeicherten Leistungsangaben sind unvollständig.");
+      }
+      requiredTexts.push(serviceFrom === serviceTo
+        ? `Leistungsdatum: ${formatGermanDate(serviceFrom)}`
+        : `Leistungszeitraum: ${formatGermanDate(serviceFrom)} bis ${formatGermanDate(serviceTo)}`);
+    }
+    // Legacy text-only receipts are untouched. Early marked snapshots may already
+    // contain these exact generated lines; do not emit them twice.
+    const storedFooter = trimmed(receipt.receiptTextSnapshot?.footerText);
+    const footer = requiredTexts.length
+      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join("\n")
+      : storedFooter;
     const customerFields = customerDocumentFields(receipt, number, kind, options);
     const voucherPayment = receipt.voucherPayment && typeof receipt.voucherPayment === "object" ? {
       reference: trimmed(receipt.voucherPayment.reference),
@@ -394,6 +421,7 @@
       issuer,
       branding,
       businessArea: clone(receipt.businessAreaSnapshot || receipt.contextSnapshot?.businessArea) || null,
+      invoiceKind: trimmed(receipt.invoiceSnapshot?.kind),
       serviceLocation: normalizedLocation?.name && !locationMatchesIssuer(normalizedLocation, baseIssuer)
         ? normalizedLocation
         : null,
@@ -423,7 +451,7 @@
       correctionReference: trimmed(receipt.reference || receipt.references?.originalReceiptNumber),
       texts: {
         thankYou: trimmed(receipt.receiptTextSnapshot?.thankYouText) || "Vielen Dank für Ihren Besuch.",
-        footer: trimmed(receipt.receiptTextSnapshot?.footerText)
+        footer
       },
       qr: qrModel("receipt", id, options)
     };
@@ -495,7 +523,7 @@
   }
 
   function wrapText(font, rawText, size, maxWidth) {
-    const text = safePdfText(font, rawText);
+    const text = safePdfText(font, stringValue(rawText).replace(/\r\n?|\n/gu, " "));
     if (!text) return [];
     const words = text.split(/\s+/u);
     const lines = [];
@@ -633,6 +661,8 @@
     }
     if (model.prescriptionDate) height += 20;
     if (model.customerCareAdvice) height += 14 + wrapText(fonts.regular, `Pflegehinweis: ${model.customerCareAdvice}`, 7.5, contentWidth).length * 9;
+    if (model.invoiceKind) height += 16;
+    if (model.invoiceKind === "invoice") height += model.taxes.length * 13;
     height += 65;
     if (model.taxes.length && model.kind.code !== "voucher-sale") height += 28 + model.taxes.length * 13;
     if (model.voucherPayment) height += 24;
@@ -738,7 +768,8 @@
     y -= 4;
     drawRule(page, margin, right, y, colors.line);
     y -= 17;
-    drawText(page, fonts.bold, `${model.kind.label} ${model.number}`, { x: margin, y, size: 8.5, color: colors.ink });
+    if (model.invoiceKind) paragraph(model.kind.label, { font: fonts.bold, size: 8.5, gap: 12 });
+    drawText(page, fonts.bold, `${model.invoiceKind ? "Nr." : model.kind.label} ${model.number}`, { x: margin, y, size: 8.5, color: colors.ink });
     drawRight(page, fonts.regular, model.dateTime, 7.5, right, y, colors.muted);
     y -= 18;
 
@@ -803,7 +834,11 @@
         line("Rabatt gesamt", `-${formatMoney(model.totals.discountCents)}`);
       }
       line("Netto", formatMoney(model.totals.netCents));
-      model.taxes.forEach(group => line(`MwSt. ${new Intl.NumberFormat("de-DE").format(group.rate)} %`, formatMoney(group.taxCents)));
+      model.taxes.forEach(group => {
+        const rate = new Intl.NumberFormat("de-DE").format(group.rate);
+        if (model.invoiceKind === "invoice") line(`Netto zu ${rate} %`, formatMoney(group.netCents));
+        line(`MwSt. ${rate} %`, formatMoney(group.taxCents));
+      });
     }
     y -= 2;
     ensure(35);

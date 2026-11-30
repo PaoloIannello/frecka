@@ -69,6 +69,10 @@
     checkoutCustomerCareTemplateText: "",
     checkoutTreatmentError: "",
     checkoutReceiptId: null,
+    checkoutInvoiceMode: "auto",
+    checkoutServiceMode: "today",
+    checkoutServiceFrom: "",
+    checkoutServiceTo: "",
     checkoutSubmitting: false,
     checkoutOpenPaymentConfirm: false,
     priceEditorId: null,
@@ -1328,6 +1332,7 @@
     const area = contextBusinessAreas().find(entry => entry.id === areaId);
     if (!area) return false;
     state.activeBusinessArea = area.id;
+    resetCheckoutInvoice();
     resetCheckoutPrescription();
     resetCheckoutTreatmentDocumentation();
     state.activeCategory = "favorites";
@@ -1684,6 +1689,13 @@
     state.checkoutPrescriptionPlausibilityConfirmed = false;
   }
 
+  function resetCheckoutInvoice() {
+    state.checkoutInvoiceMode = "auto";
+    state.checkoutServiceMode = "today";
+    state.checkoutServiceFrom = "";
+    state.checkoutServiceTo = "";
+  }
+
   function resetCheckoutTreatmentDocumentation() {
     state.checkoutInternalDocumentation = "";
     state.checkoutCustomerCareAdvice = "";
@@ -1829,6 +1841,11 @@
 
   async function finishReceipt(leavePaymentOpen = false) {
     if (state.checkoutSubmitting) return;
+    if (!["vat", "small-business"].includes(data.taxSettings.status)) {
+      state.checkoutVoucherError = "Bitte zuerst den Steuerstatus unter Einstellungen → Betrieb festlegen. Es wurde kein Beleg abgeschlossen.";
+      renderCheckout();
+      return;
+    }
     if (!activeCompanyIsProductive()) {
       state.checkoutVoucherError = "Für die produktive Nutzung dieses Unternehmens ist eine eigene Aktivierung erforderlich.";
       renderCheckout();
@@ -1840,6 +1857,25 @@
       return;
     }
     const customer = selectedCustomer();
+    const now = new Date();
+    const issuedOn = new Intl.DateTimeFormat("sv-SE").format(now);
+    const serviceFrom = state.checkoutServiceMode === "today" ? issuedOn : state.checkoutServiceFrom;
+    const serviceTo = state.checkoutServiceMode === "period" ? state.checkoutServiceTo : serviceFrom;
+    let invoiceSnapshot;
+    try {
+      const location = serviceLocationContextSnapshot(serviceLocationForBusinessArea(state.activeBusinessArea));
+      invoiceSnapshot = persistence.prepareB2cInvoice({
+        totalCents: Math.round(cartTotal() * 100),
+        fullInvoice: state.checkoutInvoiceMode === "full",
+        company: { ...data.company, taxNumber: location?.effectiveTaxNumber || data.company.taxNumber },
+        customer: customer ? { ...customer, name: customerName(customer) } : null,
+        serviceFrom, serviceTo, issuedOn
+      });
+    } catch (error) {
+      state.checkoutVoucherError = error.userMessage || "Bitte die Rechnungsangaben prüfen.";
+      renderCheckout();
+      return;
+    }
     const treatmentCapabilityActive = Boolean(customer
       && data.businessAreas.find(area => area.id === state.activeBusinessArea)?.features?.prescriptionDocumentation === true);
     if (treatmentCapabilityActive && !state.treatmentRecordsReady) {
@@ -1883,8 +1919,26 @@
       renderCheckout();
       return;
     }
+    const defaultTaxRate = Number(data.taxSettings.defaultRate ?? data.company.defaultTaxRate ?? 19);
+    try {
+      for (const item of state.cart) {
+        globalThis.FRECKA_PERSISTENCE.calculateReceiptTax(
+          Math.round(Number(item.price || 0) * Number(item.quantity || 1) * 100),
+          Number(item.taxRate ?? defaultTaxRate), data.taxSettings.status
+        );
+      }
+    } catch (error) {
+      state.checkoutVoucherError = error.userMessage || "Bitte Betrag und Steuersatz der Positionen prüfen.";
+      renderCheckout();
+      return;
+    }
     state.checkoutSubmitting = true;
-    const defaultTaxRate = Number(data.taxSettings.defaultRate || data.company.defaultTaxRate || 19);
+    const taxSnapshot = {
+      status: data.taxSettings.status,
+      notice: data.taxSettings.status === "small-business"
+        ? "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG."
+        : ""
+    };
 
     const items = state.cart.map(item => {
       const quantity = Number(item.quantity || 1);
@@ -1893,9 +1947,10 @@
       const originalTotal = Math.round(originalUnitPrice * quantity * 100) / 100;
       const total = Math.round(unitPrice * quantity * 100) / 100;
       const discountTotal = Math.max(0, Math.round((originalTotal - total) * 100) / 100);
-      const taxRate = Number(item.taxRate ?? defaultTaxRate);
-      const netTotal = Math.round((total / (1 + taxRate / 100)) * 100) / 100;
-      const taxAmount = Math.round((total - netTotal) * 100) / 100;
+      const tax = globalThis.FRECKA_PERSISTENCE.calculateReceiptTax(Math.round(total * 100), Number(item.taxRate ?? defaultTaxRate), taxSnapshot.status);
+      const taxRate = tax.taxRate;
+      const netTotal = tax.netCents / 100;
+      const taxAmount = tax.taxCents / 100;
 
       let discountLabel = "";
       if (item.discountType === "percent" && Number(item.discountPercent || 0) > 0) {
@@ -1929,7 +1984,7 @@
     const netTotal = Math.round(items.reduce((sum, item) => sum + item.netTotal, 0) * 100) / 100;
     const taxTotal = Math.round(items.reduce((sum, item) => sum + item.taxAmount, 0) * 100) / 100;
 
-    const taxGroups = Object.values(items.reduce((groups, item) => {
+    const taxGroups = taxSnapshot.status === "small-business" ? [] : Object.values(items.reduce((groups, item) => {
       const key = String(item.taxRate);
       if (!groups[key]) groups[key] = { rate: item.taxRate, net: 0, tax: 0, gross: 0 };
       groups[key].net += item.netTotal;
@@ -1943,7 +1998,6 @@
       gross: Math.round(group.gross * 100) / 100
     }));
 
-    const now = new Date();
     const receiptDate = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }).format(now);
     const receiptTime = new Intl.DateTimeFormat("de-DE", { timeStyle: "short" }).format(now);
     const remainderPayment = voucherAmounts?.remainder > 0
@@ -1984,6 +2038,8 @@
       netTotal,
       taxTotal,
       taxGroups,
+      taxSnapshot,
+      invoiceSnapshot,
       payment: receiptPaymentMethod,
       paymentStatus,
       paymentMethod: receiptPaymentMethod,
@@ -2282,7 +2338,13 @@
     mainContent.innerHTML = `<section class="flow-page checkout-page page-enter">
       <div class="flow-head compact-work-head"><button class="button button-back" type="button" data-route="catalog"><span aria-hidden="true">←</span> Zurück</button><p class="eyebrow">Neuer Beleg</p><h1 class="flow-title">Beleg abschließen</h1><p class="page-copy">Prüfen, optional Kunde wählen und Zahlungsart simulieren.</p></div>
       <section class="checkout-section"><div class="section-title-row"><h2>Positionen</h2><button class="text-action" type="button" data-route="edit-cart">Bearbeiten</button></div><div class="checkout-items">${state.cart.map(item => `<div class="checkout-item"><span><strong>${escapeHtml(item.title)}</strong><small>${item.quantity} × ${formatCurrency(item.price)}</small></span><strong>${formatCurrency(item.price * item.quantity)}</strong></div>`).join("")}</div></section>
-      <section class="checkout-section"><h2>Kunde <span>optional</span></h2><div class="mini-choice-grid">${customerCards}</div></section>
+      <section class="checkout-section"><h2>Rechnungsangaben</h2>
+        <p class="page-copy">Für Privatkunden. Bis 250 € ist eine Kleinbetragsrechnung möglich. Darüber sind vollständige Empfängerangaben erforderlich. Keine B2B-, Auslands- oder Vorauszahlungsrechnungen.</p>
+        <label class="setting-field"><span>Dokument</span><select id="checkoutInvoiceMode"><option value="auto" ${state.checkoutInvoiceMode === "auto" ? "selected" : ""}>${cartTotal() > 250 ? "Rechnung mit Empfängerangaben" : "Kleinbetragsrechnung"}</option><option value="full" ${state.checkoutInvoiceMode === "full" ? "selected" : ""}>Vollständige Rechnung mit Empfängerangaben</option></select></label>
+        <label class="setting-field"><span>Leistung erbracht</span><select id="checkoutServiceMode">${[["today", "Heute"], ["date", "An einem anderen Tag"], ["period", "In einem Zeitraum"]].map(([value, label]) => `<option value="${value}" ${state.checkoutServiceMode === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+        ${state.checkoutServiceMode === "today" ? '<p class="page-copy">Das heutige Datum wird beim Abschluss als Leistungsdatum gespeichert.</p>' : `<label class="setting-field"><span>${state.checkoutServiceMode === "period" ? "Von" : "Leistungsdatum"}</span><input id="checkoutServiceFrom" type="date" value="${escapeHtml(state.checkoutServiceFrom)}"></label>${state.checkoutServiceMode === "period" ? `<label class="setting-field"><span>Bis</span><input id="checkoutServiceTo" type="date" value="${escapeHtml(state.checkoutServiceTo)}"></label>` : ""}`}
+      </section>
+      <section class="checkout-section"><h2>Kunde <span>${cartTotal() > 250 || state.checkoutInvoiceMode === "full" ? "Name und Anschrift erforderlich" : "optional"}</span></h2><div class="mini-choice-grid">${customerCards}</div></section>
       ${checkoutCustomer && data.businessAreas.find(area => area.id === state.activeBusinessArea)?.features?.prescriptionDocumentation === true ? `<section class="checkout-section checkout-prescription-section" aria-labelledby="checkoutPrescriptionTitle">
         <div class="section-title-row"><h2 id="checkoutPrescriptionTitle">Rezept <span>optional</span></h2>${checkoutPrescription ? '<button class="text-action" type="button" data-clear-checkout-prescription>Ohne Rezept</button>' : ""}</div>
         ${checkoutPrescriptions.length ? `<div class="checkout-prescription-list">${checkoutPrescriptions.map(entry => {
@@ -2351,6 +2413,16 @@
       <div class="checkout-action"><button class="button button-primary" type="button" data-action="finish-demo" ${state.checkoutSubmitting ? "disabled" : ""}>${state.checkoutSubmitting ? "Wird abgeschlossen …" : "Beleg abschließen"}</button></div>
     </section>`;
 
+    for (const [id, key] of [["checkoutInvoiceMode", "checkoutInvoiceMode"], ["checkoutServiceMode", "checkoutServiceMode"]]) {
+      document.getElementById(id)?.addEventListener("change", event => {
+        state[key] = event.target.value;
+        state.checkoutVoucherError = "";
+        renderCheckout();
+      });
+    }
+    for (const [id, key] of [["checkoutServiceFrom", "checkoutServiceFrom"], ["checkoutServiceTo", "checkoutServiceTo"]]) {
+      document.getElementById(id)?.addEventListener("input", event => { state[key] = event.target.value; });
+    }
     document.getElementById("checkoutVoucherCode")?.addEventListener("input", event => {
       state.checkoutVoucherCode = event.target.value;
       state.checkoutVoucherError = "";
@@ -4190,7 +4262,7 @@
         title: name,
         priceCents: 0,
         price: 0,
-        taxRate: Number(data.taxSettings.defaultRate || 19),
+        taxRate: Number(data.taxSettings.defaultRate ?? 19),
         active: true,
         favorite: index < 2,
         sortOrder: offset + (index + 1) * 10,
@@ -4740,9 +4812,9 @@
   function setupTestReceipt() {
     const defaultArea = defaultBusinessArea();
     const branding = brandingContextSnapshot(defaultArea?.id);
-    const taxRate = Number(data.taxSettings.defaultRate || 19);
     const payment = activeNormalPaymentChoices()[0]?.title || "Zahlungsart";
     const catalogItem = catalogEntries(defaultArea?.id).find(item => ["service", "product"].includes(item.type) && item.active !== false && item.needsReview !== true);
+    const taxRate = Number(catalogItem?.taxRate ?? data.taxSettings.defaultRate ?? 19);
     const testItemName = catalogItem ? catalogItemName(catalogItem) : "Testleistung";
     const testItemPrice = catalogItem ? catalogItemPrice(catalogItem) : 10;
     const brandingName = distinctBrandingName(branding, data.company);
@@ -4756,7 +4828,7 @@
       <div class="setup-test-line"><span>${escapeHtml(testItemName)}</span><strong>${formatCurrency(testItemPrice)}</strong></div>
       <div class="setup-test-line total"><span>Gesamt</span><strong>${formatCurrency(testItemPrice)}</strong></div>
       ${catalogItem ? "" : `<p class="setup-test-warning">Noch kein vollständig geprüfter Katalogeintrag – deshalb wird eine neutrale Testleistung verwendet.</p>`}
-      <p>${data.taxSettings.status === "vat" ? `Enthaltene USt.: ${escapeHtml(taxRate)} %` : "Steuerstatus: " + escapeHtml(data.taxSettings.status === "small-business" ? "Kleinunternehmen" : "noch nicht festgelegt")}</p>
+      <p>${data.taxSettings.status === "vat" ? `Enthaltene USt.: ${escapeHtml(taxRate)} %` : escapeHtml(data.taxSettings.status === "small-business" ? "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG." : "Steuerstatus: noch nicht festgelegt")}</p>
       <p>Zahlungsart: ${escapeHtml(payment)}</p>
       ${data.receiptSettings.footerText ? `<p>${escapeHtml(data.receiptSettings.footerText)}</p>` : ""}
       ${data.receiptSettings.thankYouText ? `<p>${escapeHtml(data.receiptSettings.thankYouText)}</p>` : ""}
@@ -4794,7 +4866,7 @@
       case 3: return `<section class="settings-form-card settings-single-column">${cardTitle("Leistungsorte", "location")}<p class="settings-neutral-note">Leistungsorte beschreiben, wo deine Leistungen tatsächlich erbracht werden. Die Unternehmensanschrift bleibt unabhängig davon bestehen.</p><label class="company-location-toggle"><input type="checkbox" name="useAsServiceLocation" ${data.company.useAsServiceLocation !== false ? "checked" : ""}><span><strong>Unternehmensanschrift gleichzeitig als Leistungsort verwenden</strong><small>Du kannst weitere Orte später zentral ergänzen.</small></span></label></section><div class="setup-location-overview">${data.serviceLocations.map(entry => { const snapshot = serviceLocationContextSnapshot(entry); return `<article><strong>${escapeHtml(entry.name)}</strong><small>${escapeHtml(snapshot.street)} · ${escapeHtml(addressCityLine(snapshot))}</small><span>${entry.businessAreaIds.map(id => data.businessAreas.find(area => area.id === id)?.label).filter(Boolean).map(escapeHtml).join(", ")}</span></article>`; }).join("")}</div>${setupActions()}`;
       case 4: return `<section class="settings-form-card settings-single-column"><fieldset class="settings-option-list"><legend>Wie ist dein Steuerstatus?</legend>
         ${[["vat","Umsatzsteuer wird berechnet","Neue Belege zeigen den gewählten Standardsteuersatz."],["small-business","Kleinunternehmerregelung","Belege werden ohne ausgewiesene Umsatzsteuer vorbereitet."],["undecided","Noch nicht sicher","Du kannst fortfahren und die Auswahl später klären."]].map(([value,label,note]) => `<label><input type="radio" name="taxStatus" value="${value}" ${data.taxSettings.status === value ? "checked" : ""}><span><strong>${label}</strong><small>${note}</small></span></label>`).join("")}</fieldset>
-        <div class="setup-tax-rate" ${data.taxSettings.status === "vat" ? "" : "hidden"}><span>Standard-Steuersatz</span><div class="setup-choice-row"><label><input type="radio" name="defaultTaxRate" value="19" ${data.taxSettings.defaultRate === 19 ? "checked" : ""}><span>19 %</span></label><label><input type="radio" name="defaultTaxRate" value="7" ${data.taxSettings.defaultRate === 7 ? "checked" : ""}><span>7 %</span></label></div></div>
+        <div class="setup-tax-rate" ${data.taxSettings.status === "vat" ? "" : "hidden"}><span>Standard-Steuersatz</span><div class="setup-choice-row">${[19, 7, 0].map(rate => `<label><input type="radio" name="defaultTaxRate" value="${rate}" ${data.taxSettings.defaultRate === rate ? "checked" : ""}><span>${rate} %</span></label>`).join("")}</div></div>
         <p class="settings-neutral-note">Bitte kläre Unsicherheiten mit deiner Steuerberatung. FRECKA trifft keine rechtliche Entscheidung.</p></section>${setupActions()}`;
       case 5: return `<section class="settings-form-card settings-single-column"><h2>Belegnummern</h2><div class="receipt-number-preview full"><span>Nächster automatisch vergebener Stand</span><strong>${escapeHtml(receiptNumberPreview)}</strong><small>Normale Belege und Gutscheinverkäufe verwenden denselben geschützten Nummernkreis.</small></div><p class="settings-neutral-note">Der Nummernkreis ist nach seiner Verwendung nur lesbar. Bereits vergebene Nummern werden weder zurückgesetzt noch neu vergeben.</p></section>${setupActions()}`;
       case 6: return `<div class="payment-settings-list">${data.paymentChoices.map(choice => `<article class="payment-setting-row"><span class="payment-setting-icon" aria-hidden="true">${escapeHtml(choice.icon)}</span><span class="payment-setting-name"><strong>${escapeHtml(choice.title)}</strong><small>${choice.id === "voucher" ? "Gutscheinsystem" : "Normale Zahlungsart"}</small></span><label class="payment-setting-toggle"><input type="checkbox" data-payment-toggle="${escapeHtml(choice.id)}" ${choice.active !== false ? "checked" : ""}><span>${choice.active !== false ? "Aktiv" : "Deaktiviert"}</span></label></article>`).join("")}</div><p class="prototype-note">Mindestens eine normale Zahlungsart muss aktiv bleiben. Offene Zahlungen werden getrennt im Checkout erfasst.</p>${setupActions()}`;
@@ -4961,9 +5033,12 @@
     if (state.setupStep === 4) {
       const status = String(formData.get("taxStatus") || "undecided");
       const defaultRate = Number(formData.get("defaultTaxRate"));
-      if (status === "vat" && ![7, 19].includes(defaultRate)) return "Bitte einen Standard-Steuersatz auswählen.";
+      if (status === "vat" && ![0, 7, 19].includes(defaultRate)) return "Bitte einen Standard-Steuersatz auswählen.";
       data.taxSettings.status = ["vat", "small-business", "undecided"].includes(status) ? status : "undecided";
       if (status === "vat") {
+        if (defaultRate === 0 && !data.taxSettings.rates.some(rate => rate.rate === 0)) {
+          data.taxSettings.rates.push({ id: "tax-0", rate: 0, active: true });
+        }
         data.taxSettings.defaultRate = defaultRate;
         if (data.company.defaultTaxRate !== defaultRate) {
           data.company.defaultTaxRate = defaultRate;
@@ -5805,6 +5880,7 @@
 
   function applyRestoredTenantRecords(records) {
     // Restore also replaces the data context when the active profile ID is unchanged.
+    resetCheckoutInvoice();
     resetSetupTransientState();
     applySettingsRecord(records.settings);
     applyCatalogRecord(records.catalog);
@@ -6195,6 +6271,7 @@
       resetCheckoutVoucher();
       resetCheckoutPrescription();
       resetCheckoutTreatmentDocumentation();
+      resetCheckoutInvoice();
       state.prescriptionDraft = null;
       state.prescriptionDetailId = null;
       state.treatmentTemplateDraft = null;
@@ -6315,7 +6392,7 @@
         <section class="settings-form-card settings-single-column">
           <h2>Standard-MwSt.</h2>
           <div class="tax-rate-list">
-            ${settings.rates.map(rate => `<div class="tax-rate-row">
+            ${(settings.rates.some(rate => rate.rate === 0) ? settings.rates : [...settings.rates, { id: "tax-0", rate: 0, active: false }]).map(rate => `<div class="tax-rate-row">
               <label><input type="checkbox" name="activeTaxRate" value="${rate.rate}" ${rate.active ? "checked" : ""}><span>${rate.rate} % aktiv</span></label>
               <label><input type="radio" name="defaultTaxRate" value="${rate.rate}" ${settings.defaultRate === rate.rate ? "checked" : ""}><span>Standard</span></label>
             </div>`).join("")}
@@ -6478,7 +6555,8 @@
     const selectedCategoryId = item
       ? item.categoryId || ""
       : categories.find(category => category.active !== false)?.id || "";
-    const taxRates = data.taxSettings.rates.filter(rate => rate.active !== false);
+    const taxRates = data.taxSettings.rates.filter(rate => rate.active !== false || rate.rate === 0);
+    if (!taxRates.some(rate => rate.rate === 0)) taxRates.push({ id: "tax-0", rate: 0 });
     const price = item ? (Number(item.priceCents || 0) / 100).toFixed(2).replace(".", ",") : "";
     const requiresPriceConfirmation = item?.needsReview === true && item.priceConfirmed === false;
     const requiresTaxConfirmation = item?.needsReview === true && item.taxRateConfirmed === false;
@@ -6489,7 +6567,7 @@
         <label class="setting-field full"><span>Name</span><input name="name" required maxlength="100" value="${escapeHtml(item ? catalogItemName(item) : "")}"></label>
         <label class="setting-field"><span>Kategorie <small>optional</small></span><select name="categoryId"><option value="" ${selectedCategoryId ? "" : "selected"}>Ohne Kategorie</option>${categories.map(category => `<option value="${escapeHtml(category.id)}" ${selectedCategoryId === category.id ? "selected" : ""}>${escapeHtml(category.name)}${category.active === false ? " · deaktiviert" : ""}</option>`).join("")}</select><small>Neue Einträge starten mit einer passenden aktiven Kategorie. Genau eine Kategorie ist möglich.</small></label>
         <label class="setting-field"><span>Preis in Euro</span><input name="price" inputmode="decimal" required placeholder="0,00" value="${escapeHtml(price)}"></label>
-        <label class="setting-field"><span>Steuersatz</span><select name="taxRate" required>${taxRates.map(rate => `<option value="${rate.rate}" ${Number(item?.taxRate ?? data.taxSettings.defaultRate) === Number(rate.rate) ? "selected" : ""}>${rate.rate} %</option>`).join("")}</select><small>Nur aktive Steuersätze.</small></label>
+        <label class="setting-field"><span>Steuersatz</span><select name="taxRate" required>${taxRates.map(rate => `<option value="${rate.rate}" ${Number(item?.taxRate ?? data.taxSettings.defaultRate) === Number(rate.rate) ? "selected" : ""}>${rate.rate} %</option>`).join("")}</select><small>Aktive Steuersätze sowie 0 %. Bitte fachlich prüfen; 0 % ist kein automatischer Steuerbefreiungshinweis.</small></label>
         ${type === "product" ? `<label class="setting-field"><span>Artikelnummer <small>optional</small></span><input name="sku" maxlength="60" value="${escapeHtml(item?.sku || "")}"></label><label class="setting-field"><span>Einheit</span><input value="Stück" disabled><input type="hidden" name="unit" value="Stück"></label>` : ""}
         <label class="setting-field full"><span>Beschreibung <small>optional</small></span><textarea name="description" rows="3" maxlength="500">${escapeHtml(item?.description || "")}</textarea></label>
         <div class="catalog-check-list full">
@@ -6595,7 +6673,7 @@
     if (!name) return "Bitte einen Namen eingeben.";
     if (priceCents === null) return "Bitte einen gültigen Preis ab 0,00 € eingeben.";
     if (priceCents === 0 && !formData.has("confirmPrice")) return "Bitte den Preis 0,00 € ausdrücklich bestätigen.";
-    if (!data.taxSettings.rates.some(rate => rate.active !== false && Number(rate.rate) === taxRate)) return "Bitte einen aktiven Steuersatz wählen.";
+    if (taxRate !== 0 && !data.taxSettings.rates.some(rate => rate.active !== false && Number(rate.rate) === taxRate)) return "Bitte einen aktiven Steuersatz wählen.";
     if (category && (category.businessAreaId !== area.id || category.type !== type)) return "Bitte eine passende Kategorie wählen.";
     if (existing?.source === "template" && existing.taxRateConfirmed === false && !formData.has("confirmTaxRate")) return "Bitte den vorgeschlagenen Steuersatz fachlich prüfen und bestätigen.";
     const now = new Date().toISOString();
@@ -6936,6 +7014,7 @@
     return true;
   }
   function startNewReceipt() {
+    resetCheckoutInvoice();
     if (!activeCompanyIsProductive()) {
       state.settingsStorageNotice = "Für die produktive Nutzung dieses Unternehmens ist eine eigene Aktivierung erforderlich.";
       state.settingsStorageNoticeIsError = true;
@@ -8390,6 +8469,7 @@
     if (action === "copy-receipt") {
       const receipt = receiptById(state.receiptDetailId);
       if (receipt && receipt.companyId === activeCompanyId() && receipt.receiptKind !== "voucher-sale") {
+        resetCheckoutInvoice();
         resetCheckoutPrescription();
         resetCheckoutTreatmentDocumentation();
         state.checkoutReceiptId = null;
@@ -8871,6 +8951,9 @@
       const previousCompanyTaxRate = data.company.defaultTaxRate;
       const previousCompanyUpdatedAt = data.company.updatedAt;
       data.taxSettings.status = ["vat", "small-business", "undecided"].includes(formData.get("taxStatus")) ? formData.get("taxStatus") : "undecided";
+      if (activeRates.includes(0) && !data.taxSettings.rates.some(rate => rate.rate === 0)) {
+        data.taxSettings.rates.push({ id: "tax-0", rate: 0, active: true });
+      }
       data.taxSettings.rates.forEach(rate => { rate.active = activeRates.includes(rate.rate); });
       data.taxSettings.defaultRate = defaultRate;
       if (data.company.defaultTaxRate !== defaultRate) {
@@ -9339,6 +9422,7 @@
       return;
     }
     if (pendingAction === "discard-open-receipt") {
+      resetCheckoutInvoice();
       state.cart = [];
       state.cartExpanded = false;
       state.selectedCustomerId = null;

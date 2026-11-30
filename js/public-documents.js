@@ -173,7 +173,9 @@
       model.remainderPayment ? [trimmed(model.remainderPayment.method), Number(model.remainderPayment.amountCents)] : null,
       model.linkedVoucher?.code ? maskedVoucherCode(model.linkedVoucher.code) : "",
       trimmed(model.correctionReference),
-      [trimmed(model.texts?.thankYou), trimmed(model.texts?.footer)]
+      [trimmed(model.texts?.thankYou), [model.invoiceKind ? trimmed(model.texts?.footer).replace(/\r?\n/gu, " ") : trimmed(model.texts?.footer), model.invoiceKind === "invoice"
+        ? "Gekürzte digitale Belegansicht. Die vollständige Rechnung erhältst du als PDF vom Aussteller."
+        : ""].filter(Boolean).join(" ")]
     ];
   }
 

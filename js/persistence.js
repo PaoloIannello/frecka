@@ -2089,6 +2089,77 @@
     return { record: aggregate, treatmentRecord, created: true };
   }
 
+  // Pure calculation for new receipts only; never reinterpret historical snapshots.
+  function calculateReceiptTax(totalCents, rate, status) {
+    if (!["vat", "small-business"].includes(status)) {
+      throw new PersistenceError("TAX_STATUS_REQUIRED", "Bitte zuerst den Steuerstatus unter Einstellungen → Betrieb festlegen.");
+    }
+    if (!Number.isSafeInteger(totalCents) || totalCents < 0 || !Number.isFinite(rate) || rate < 0 || rate > 100) {
+      throw new PersistenceError("INVALID_TAX_INPUT", "Bitte Betrag und Steuersatz der Position prüfen.");
+    }
+    const taxRate = status === "small-business" ? 0 : rate;
+    const netCents = Math.round(totalCents / (1 + taxRate / 100));
+    return { taxRate, netCents, taxCents: totalCents - netCents };
+  }
+
+  function prepareB2cInvoice({ totalCents, fullInvoice = false, company, customer, serviceFrom, serviceTo, issuedOn }) {
+    const validDate = value => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)
+      && Number.isFinite(Date.parse(`${value}T12:00:00Z`))
+      && new Date(`${value}T12:00:00Z`).toISOString().slice(0, 10) === value;
+    const required = value => typeof value === "string" && value.trim().length > 0;
+    const failInvoice = message => { throw new PersistenceError("INVOICE_DETAILS_REQUIRED", message); };
+    if (!Number.isSafeInteger(totalCents) || totalCents < 0) failInvoice("Bitte den Rechnungsbetrag prüfen.");
+    if (!validDate(issuedOn) || !validDate(serviceFrom) || !validDate(serviceTo)
+      || serviceFrom > serviceTo || serviceTo > issuedOn) {
+      failInvoice("Bitte ein gültiges Leistungsdatum oder einen abgeschlossenen Leistungszeitraum angeben. Vorauszahlungen werden hier nicht unterstützt.");
+    }
+    if (![company?.owner, company?.street, company?.zip, company?.city].every(required)) {
+      failInvoice("Bitte zuerst Unternehmer/in und vollständige Unternehmensanschrift in den Einstellungen ergänzen.");
+    }
+    const kind = totalCents > 25000 || fullInvoice ? "invoice" : "small-amount";
+    if (kind === "invoice") {
+      if (![customer?.name, customer?.street, customer?.postalCode || customer?.zip, customer?.city].every(required)) {
+        failInvoice("Bitte für diese Rechnung einen Kunden mit vollständigem Namen und Anschrift auswählen oder ergänzen.");
+      }
+      if (!required(company?.taxNumber) && !required(company?.vatId)) {
+        failInvoice("Bitte für diese Rechnung eine Steuernummer oder USt-IdNr. in den Einstellungen ergänzen.");
+      }
+    }
+    return { formatVersion: 1, audience: "consumer", kind, serviceFrom, serviceTo, issuedOn };
+  }
+
+  function validateNewReceiptTax(receipt, status) {
+    const conflict = () => { throw new PersistenceError("RECEIPT_TAX_CONFLICT", "Steuerstatus und gespeicherte Belegbeträge stimmen nicht überein. Es wurde kein Beleg gespeichert."); };
+    if (!["vat", "small-business"].includes(status)) {
+      throw new PersistenceError("TAX_STATUS_REQUIRED", "Bitte zuerst den Steuerstatus unter Einstellungen → Betrieb festlegen.");
+    }
+    if (!isPlainObject(receipt.taxSnapshot) || receipt.taxSnapshot.status !== status) conflict();
+    const positions = receipt.positions;
+    if (!positions.length) conflict();
+    const sums = { gross: 0, net: 0, tax: 0 };
+    const groups = new Map();
+    positions.forEach(position => {
+      const expected = calculateReceiptTax(position.totalCents, position.taxRate, status);
+      if (position.taxRate !== expected.taxRate || position.netCents !== expected.netCents || position.taxCents !== expected.taxCents) conflict();
+      sums.gross += position.totalCents;
+      sums.net += position.netCents;
+      sums.tax += position.taxCents;
+      const group = groups.get(position.taxRate) || { gross: 0, net: 0, tax: 0 };
+      group.gross += position.totalCents;
+      group.net += position.netCents;
+      group.tax += position.taxCents;
+      groups.set(position.taxRate, group);
+    });
+    if (receipt.totalCents !== sums.gross || receipt.netTotalCents !== sums.net || receipt.taxTotalCents !== sums.tax) conflict();
+    if (receipt.taxBreakdown.length !== groups.size) conflict();
+    const seen = new Set();
+    receipt.taxBreakdown.forEach(group => {
+      const expected = groups.get(group.rate);
+      if (!expected || seen.has(group.rate) || group.netCents !== expected.net || group.taxCents !== expected.tax || group.grossCents !== expected.gross) conflict();
+      seen.add(group.rate);
+    });
+  }
+
   function normalizeReceiptPosition(position, fallbackTaxRate = 0) {
     const source = isPlainObject(position) ? position : {};
     const quantity = Math.max(0, finiteNumber(source.quantity, 1));
@@ -6601,7 +6672,7 @@
       return { number: receiptNumber, sequence, year, profile };
     }
 
-    function prepareReceiptCommit(draft, existingSettings, requestedSettings, currentReceipts) {
+    function prepareReceiptCommit(draft, existingSettings, requestedSettings, currentReceipts, voucherSale = false) {
       const mergedSettings = prepareSettingsForReceiptCommit(existingSettings, requestedSettings);
       const existingById = currentReceipts.receipts.find(receipt => receipt.id === draft.id);
       if (existingById) {
@@ -6625,6 +6696,28 @@
       }
       if (draftCompanyId && draftCompanyId !== companyProfile.id) {
         throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Der Belegentwurf gehört zu einem anderen Unternehmensprofil.");
+      }
+      if (!voucherSale) {
+        if (draft.receiptKind === "voucher-sale" || !isPlainObject(draft.invoiceSnapshot)) {
+          throw new PersistenceError("INVOICE_DETAILS_REQUIRED", "Für einen neuen normalen Beleg fehlen die Rechnungsangaben.");
+        }
+        const company = draft.companySnapshot || draft.contextSnapshot?.company || companyProfile.company;
+        const location = draft.serviceLocationSnapshot || draft.contextSnapshot?.serviceLocation;
+        draft.invoiceSnapshot = prepareB2cInvoice({
+          totalCents: centsFrom(draft.totalCents, draft.total),
+          fullInvoice: draft.invoiceSnapshot.kind === "invoice",
+          company: { ...company, taxNumber: location?.effectiveTaxNumber || company.taxNumber },
+          customer: draft.customerSnapshot || draft.customer,
+          serviceFrom: draft.invoiceSnapshot.serviceFrom,
+          serviceTo: draft.invoiceSnapshot.serviceTo,
+          issuedOn: draft.invoiceSnapshot.issuedOn
+        });
+        const pending = normalizeReceiptEntry({ ...draft, number: "pending", receiptNumber: "pending", companyId: companyProfile.id }, completedAt);
+        validateNewReceiptTax(pending, companyProfile.taxSettings.status);
+        draft.taxSnapshot = {
+          status: companyProfile.taxSettings.status,
+          notice: companyProfile.taxSettings.status === "small-business" ? "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG." : ""
+        };
       }
       const allocated = allocateReceiptNumber(mergedSettings, companyProfile.id, "receipt", completedAt, currentReceipts, draft.date);
       const receipt = normalizeReceiptEntry({
@@ -6948,7 +7041,7 @@
                         : "Der Verkaufsbeleg ist bereits ohne passenden Gutschein vorhanden. Der Vorgang wurde nicht verändert."
                     );
                   }
-                  const preparedReceipt = prepareReceiptCommit(draft, settingsRequest.result, requestedSettings, currentReceipts);
+                  const preparedReceipt = prepareReceiptCommit(draft, settingsRequest.result, requestedSettings, currentReceipts, true);
                   const soldHistory = Array.isArray(input.history) && input.history.length
                     ? input.history.map(entry => ({ ...entry }))
                     : [{ type: "sold", amountCents: centsFrom(input.issuedValueCents, input.issuedValue), balanceAfterCents: centsFrom(input.issuedValueCents, input.issuedValue) }];
@@ -7409,6 +7502,9 @@
           customerId: source.customerId,
           customerSnapshot: source.customerSnapshot,
           customer: source.customerSnapshot,
+          taxSnapshot: cloneSafe(source.taxSnapshot || null),
+          invoiceSnapshot: cloneSafe(source.invoiceSnapshot || null),
+          receiptTextSnapshot: cloneSafe(source.receiptTextSnapshot || null),
           paymentStatus: source.paymentStatus,
           paymentMethod: source.paymentMethod,
           payment: source.paymentMethod,
@@ -7912,6 +8008,8 @@
     normalizeTreatmentRecordsRecord,
     validateTreatmentRecordReferences,
     snapshotReceipts,
+    calculateReceiptTax,
+    prepareB2cInvoice,
     normalizeReceiptsRecord,
     snapshotVouchers,
     normalizeVouchersRecord,

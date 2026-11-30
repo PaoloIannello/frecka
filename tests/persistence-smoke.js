@@ -423,6 +423,8 @@
       netTotal: 32.77,
       taxTotal: 6.23,
       taxGroups: [{ rate: 19, net: 32.77, tax: 6.23, gross: 39 }],
+      taxSnapshot: { status: "vat", notice: "" },
+      invoiceSnapshot: { formatVersion: 1, audience: "consumer", kind: "small-amount", serviceFrom: "2030-01-05", serviceTo: "2030-01-05", issuedOn: "2030-01-05" },
       paymentStatus: "paid",
       paymentMethod: "Bar",
       paymentRecordedAt: completedAt,
@@ -437,7 +439,7 @@
   }
 
   function receiptsRuntimeFixture() {
-    return { receipts: [{ ...receiptDraftFixture("receipt-existing"), number: "2030-000076" }] };
+    return { receipts: [{ ...receiptDraftFixture("receipt-existing", { invoiceSnapshot: null, taxSnapshot: null }), number: "2030-000076" }] };
   }
 
   function receiptsRecordFixture(tenantId) {
@@ -857,6 +859,8 @@
 
   function voucherSaleReceiptFixture(voucher, id = `receipt-sale-${voucher.id}`) {
     return receiptDraftFixture(id, {
+      invoiceSnapshot: null,
+      taxSnapshot: null,
       companyId: voucher.companyId,
       receiptKind: "voucher-sale",
       voucherReference: voucher.reference,
@@ -912,6 +916,8 @@
   function receiptDocumentFixture(overrides = {}) {
     return receiptDraftFixture(overrides.id || "receipt-document-test", {
       number: "2030-000099",
+      invoiceSnapshot: null,
+      taxSnapshot: null,
       ...overrides
     });
   }
@@ -2207,7 +2213,9 @@
         const receipts = await client.readReceipts();
         const vouchers = await client.readVouchers();
         const receipt = receiptDraftFixture("treatment-voucher-receipt", {
-          voucherReference: "vch_existing", total: 30, originalTotal: 30, paymentMethod: "Gutschein"
+          voucherReference: "vch_existing", total: 30, originalTotal: 30, paymentMethod: "Gutschein",
+          items: [{ title: "Testleistung", quantity: 1, unitPrice: 30, total: 30, taxRate: 19, netTotal: 25.21, taxAmount: 4.79 }],
+          netTotal: 25.21, taxTotal: 4.79, taxGroups: [{ rate: 19, net: 25.21, tax: 4.79, gross: 30 }]
         });
         const result = await client.commitVoucherRedemption(receipt, {
           voucherReference: "vch_existing", amountCents: 3000, occurredAt: "2030-01-06T10:00:00.000Z",
@@ -3849,6 +3857,8 @@
         }
       }, tenantId);
       const companyId = snapshot.stores.settings.activeCompanyId;
+      // Productive receipt tests explicitly configure tax; a new profile remains undecided by default.
+      api.activeCompanyProfile(snapshot.stores.settings).taxSettings.status = "vat";
       const area = snapshot.stores.settings.businessAreas.find(entry => entry.companyId === companyId);
       area.label = "Podologie";
       area.visibleName = "Podologie Beta";
@@ -4332,7 +4342,9 @@
           assertEqual(sale.receipt.companyId, fixture.companyId, "Gutscheinverkaufsbeleg verlor Profil 2");
           assertEqual(sale.voucher.companyId, fixture.companyId, "Gutschein verlor Profil 2");
           const redemptionDraft = companyDraft("beta-cts-redemption", sale.settingsRecord, "2030-07-03T11:00:00.000Z", {
-            voucherReference: voucher.reference, total: 30, originalTotal: 30, paymentMethod: "Gutschein"
+            voucherReference: voucher.reference, total: 30, originalTotal: 30, paymentMethod: "Gutschein",
+            items: [{ title: "Testleistung", quantity: 1, unitPrice: 30, total: 30, taxRate: 19, netTotal: 25.21, taxAmount: 4.79 }],
+            netTotal: 25.21, taxTotal: 4.79, taxGroups: [{ rate: 19, net: 25.21, tax: 4.79, gross: 30 }]
           });
           const redemption = await client.commitVoucherRedemption(redemptionDraft, {
             voucherReference: voucher.reference, amountCents: 3000, occurredAt: "2030-07-03T11:00:00.000Z",
@@ -4346,6 +4358,8 @@
             voucherReference: voucher.reference,
             total: 10,
             originalTotal: 10,
+            items: [{ title: "Testleistung", quantity: 1, unitPrice: 10, total: 10, taxRate: 19, netTotal: 8.4, taxAmount: 1.6 }],
+            netTotal: 8.4, taxTotal: 1.6, taxGroups: [{ rate: 19, net: 8.4, tax: 1.6, gross: 10 }],
             completedAt: "2030-07-03T12:00:00.000Z"
           });
           await assertRejects(() => client.commitVoucherRedemption(primaryDraft, {
@@ -4971,6 +4985,46 @@
       return () => { frame.contentWindow.Date = OriginalDate; };
     }
     return [
+      ...[320, 390].map(width => ({
+        name: `COMPLIANCE-003 REWORK: Kopieren verwirft fremde Rechnungsfelder bei ${width} px`,
+        run: async () => {
+          const test = await fixture(`invoice-copy-${width}`, "first", "completed", width);
+          await runWithCleanup(async () => {
+            const win = test.frame.contentWindow;
+            const doc = test.doc;
+            win.location.hash = "#/home";
+            await waitFor(() => doc().querySelector('[data-action="new-receipt"]'));
+            doc().querySelector('[data-action="new-receipt"]').click();
+            await waitFor(() => doc().querySelector('[data-toggle-item]'));
+            doc().querySelector('[data-toggle-item]').click();
+            doc().querySelector('[data-route="checkout"]').click();
+            await waitFor(() => doc().querySelector('#checkoutInvoiceMode'));
+            const change = (id, value, type = "change") => {
+              const input = doc().getElementById(id);
+              input.value = value;
+              input.dispatchEvent(new win.Event(type, { bubbles: true }));
+            };
+            change("checkoutInvoiceMode", "full");
+            change("checkoutServiceMode", "period");
+            change("checkoutServiceFrom", "2001-02-01", "input");
+            change("checkoutServiceTo", "2001-02-03", "input");
+            const source = win.PROTOTYPE_DATA.receipts.find(entry => entry.type === "receipt" && entry.receiptKind !== "voucher-sale");
+            assert(source, "Quellbeleg fehlt");
+            const before = clone(source);
+            win.location.hash = `#/receipt/${source.id}`;
+            await waitFor(() => doc().querySelector('[data-action="copy-receipt"]'));
+            doc().querySelector('[data-action="copy-receipt"]').click();
+            await waitFor(() => doc().querySelector('[data-route="checkout"]'));
+            doc().querySelector('[data-route="checkout"]').click();
+            await waitFor(() => doc().querySelector('#checkoutServiceMode'));
+            assertEqual(doc().getElementById("checkoutInvoiceMode").value, "auto", "Fremder Rechnungsmodus blieb erhalten");
+            assertEqual(doc().getElementById("checkoutServiceMode").value, "today", "Fremder Leistungszeitraum blieb erhalten");
+            assert(!doc().getElementById("checkoutServiceFrom"), "Fremdes Leistungsdatum blieb sichtbar");
+            assertDeepEqual(win.PROTOTYPE_DATA.receipts.find(entry => entry.id === source.id), before, "Kopieren änderte den Quellbeleg");
+            assert(doc().documentElement.scrollWidth <= width, "Rechnungsmaske läuft horizontal über");
+          }, test.clean);
+        }
+      })),
       ...["not-started", "started"].flatMap(status => ["settings", "home"].map(route => ({
         name: `ONBOARDING F2: Start-Schreibfehler und Retry ${status}/${route}, Status und Schritt erhalten`,
         run: async () => {
@@ -5040,6 +5094,8 @@
             assertDeepEqual(numbering(settings), numbering(before.stores.settings), "Vorschau reservierte Nummern");
             assertDeepEqual((await test.client.readReceipts()).receipts, before.stores.receipts.receipts, "Vorschau änderte historische Belege");
             if (kind === "extra") settings = await test.client.writeSettings(api.setCompanyBetaProductiveTest(settings, settings.activeCompanyId, true, "BETA-PREVIEW-006"));
+            api.activeCompanyProfile(settings).taxSettings.status = "vat";
+            settings = await test.client.writeSettings(settings);
             const area = settings.businessAreas.find(entry => entry.companyId === settings.activeCompanyId && entry.isDefault);
             const location = settings.serviceLocations.find(entry => entry.id === area.defaultServiceLocationId);
             const draft = receiptDraftFixture(`preview-commit-${kind}-${year}`, {
@@ -6037,6 +6093,228 @@
           assertThrows(() => qrApi.create("mail", "ref-1"), "QR_KIND_INVALID", "Unbekannter QR-Typ");
           assertThrows(() => qrApi.encodeAppLink("javascript:alert(1)"), "QR_APP_LINK_INVALID", "Unsicheres Linkprotokoll");
           assertThrows(() => qrApi.parseAppLink("#/voucher/", "https://app.example.invalid/frecka/"), "QR_REFERENCE_INVALID", "Unvollständiger Gutscheinlink");
+        }
+      },
+      {
+        name: "COMPLIANCE-003: B2C-Pflichtangaben, 250-Euro-Grenze und Leistungszeitraum",
+        run: async () => {
+          const fixture = receiptDocumentFixture();
+          const input = { totalCents: 25000, company: fixture.companySnapshot, customer: null,
+            serviceFrom: "2030-01-01", serviceTo: "2030-01-05", issuedOn: "2030-01-05" };
+          const before = clone(input);
+          assertEqual(api.prepareB2cInvoice(input).kind, "small-amount", "250 Euro falsch eingeordnet");
+          const full = { ...input, totalCents: 25001, customer: fixture.customerSnapshot };
+          assertEqual(api.prepareB2cInvoice(full).kind, "invoice", "Über 250 Euro nicht vollständig");
+          assertEqual(api.prepareB2cInvoice({ ...full, totalCents: 100, fullInvoice: true }).kind, "invoice", "Freiwillige Vollrechnung fehlt");
+          for (const invalid of [
+            { ...full, customer: null },
+            { ...full, customer: { ...fixture.customerSnapshot, street: " " } },
+            { ...full, company: { ...fixture.companySnapshot, taxNumber: "", vatId: "" } },
+            { ...input, company: { ...fixture.companySnapshot, owner: "" } },
+            { ...input, serviceFrom: "2030-02-30", serviceTo: "2030-02-30" },
+            { ...input, serviceFrom: "2030-01-06" },
+            { ...input, serviceTo: "2030-01-06" }
+          ]) {
+            let rejected = false;
+            try { api.prepareB2cInvoice(invalid); } catch (error) { rejected = error.code === "INVOICE_DETAILS_REQUIRED"; }
+            assert(rejected, "Unvollständige B2C-Rechnung wurde akzeptiert");
+          }
+          assertDeepEqual(input, before, "Prüfung veränderte Eingaben");
+        }
+      },
+      {
+        name: "COMPLIANCE-003: Writer prüft Rechnungsangaben vor Nummernvergabe",
+        run: async () => {
+          const client = context.makeClient("compliance003-writer");
+          const settings = recordFixture(client.tenantId, "completed");
+          const seed = receiptsRecordFixture(client.tenantId);
+          await client.writeSettings(settings);
+          await client.writeReceipts(seed);
+          const beforeSettings = await client.readSettings();
+          const beforeReceipts = await client.readReceipts();
+          const invoiceSnapshot = { formatVersion: 1, audience: "consumer", kind: "invoice", serviceFrom: "2030-01-01", serviceTo: "2030-01-05", issuedOn: "2030-01-05" };
+          const invalid = receiptDraftFixture("invoice-invalid", { invoiceSnapshot, customerSnapshot: null, customer: null });
+          await assertRejects(() => client.commitReceipt(invalid, settings, seed), "INVOICE_DETAILS_REQUIRED", "Unvollständiger Empfänger");
+          assertDeepEqual(await client.readSettings(), beforeSettings, "Fehler verbrauchte eine Nummer");
+          assertDeepEqual(await client.readReceipts(), beforeReceipts, "Fehler speicherte einen Teilbeleg");
+          const valid = receiptDraftFixture("invoice-valid", { invoiceSnapshot });
+          const result = await client.commitReceipt(valid, settings, seed);
+          assertEqual(result.receipt.number, "2030-000077", "Fehlversuch hinterließ Nummernlücke");
+          client.closeDatabase();
+          const stored = (await client.readReceipts()).receipts.find(entry => entry.id === "invoice-valid");
+          assertDeepEqual(stored.invoiceSnapshot, invoiceSnapshot, "Rechnungssnapshot nach Neuöffnen verändert");
+        }
+      },
+      {
+        name: "COMPLIANCE-003 REWORK: Neue normale Writerfälle sind unabhängig vom Marker geschützt",
+        run: async () => {
+          const client = context.makeClient("compliance003-required-guards");
+          const settings = recordFixture(client.tenantId, "completed");
+          const seed = receiptsRecordFixture(client.tenantId);
+          await client.writeSettings(settings);
+          await client.writeReceipts(seed);
+          const before = { settings: await client.readSettings(), receipts: await client.readReceipts() };
+          for (const [overrides, code] of [
+            [{ invoiceSnapshot: null, total: 310, customerSnapshot: null, customer: null }, "INVOICE_DETAILS_REQUIRED"],
+            [{ taxSnapshot: null }, "RECEIPT_TAX_CONFLICT"],
+            [{ taxTotal: 0 }, "RECEIPT_TAX_CONFLICT"],
+            [{ taxGroups: [{ rate: 19, net: 32.77, tax: 0, gross: 39 }] }, "RECEIPT_TAX_CONFLICT"],
+            [{ receiptKind: "voucher-sale" }, "INVOICE_DETAILS_REQUIRED"]
+          ]) {
+            await assertRejects(() => client.commitReceipt(receiptDraftFixture("invalid-new-invoice", overrides), settings, seed), code, "Neue normale Rechnung");
+            assertDeepEqual(await client.readSettings(), before.settings, "Abgewiesener Beleg änderte Nummern");
+            assertDeepEqual(await client.readReceipts(), before.receipts, "Abgewiesener Beleg schrieb Daten");
+          }
+          const smallSettings = clone(settings);
+          api.activeCompanyProfile(smallSettings).taxSettings.status = "small-business";
+          await client.writeSettings(smallSettings);
+          const beforeSmall = await client.readSettings();
+          await assertRejects(() => client.commitReceipt(receiptDraftFixture("invalid-small-business", { taxSnapshot: { status: "small-business", notice: "" } }), smallSettings, seed), "RECEIPT_TAX_CONFLICT", "Kleinunternehmer mit positiver Steuer");
+          assertDeepEqual(await client.readSettings(), beforeSmall, "Kleinunternehmerfehler verbrauchte Nummer");
+          assertDeepEqual(await client.readReceipts(), before.receipts, "Kleinunternehmerfehler speicherte Beleg");
+          const vouchers = vouchersRecordFixture(client.tenantId);
+          await client.writeVouchers(vouchers);
+          const beforeVouchers = await client.readVouchers();
+          await assertRejects(() => client.commitVoucherRedemption(
+            receiptDraftFixture("invalid-redemption", { invoiceSnapshot: null }),
+            { voucherReference: "vch_existing", amountCents: 3900, occurredAt: "2030-01-05T12:00:00.000Z", date: "05.01.2030", time: "13:00" },
+            smallSettings, seed, vouchers
+          ), "INVOICE_DETAILS_REQUIRED", "Gutscheineinlösung ohne Rechnungsangaben");
+          assertDeepEqual(await client.readVouchers(), beforeVouchers, "Abgewiesene Einlösung änderte Gutschein oder Historie");
+          assertDeepEqual(await client.readReceipts(), before.receipts, "Abgewiesene Einlösung schrieb Beleg");
+          assertDeepEqual(await client.readSettings(), beforeSmall, "Abgewiesene Einlösung verbrauchte Nummer");
+          const retry = await client.commitReceipt(receiptDraftFixture("receipt-existing", { invoiceSnapshot: null, taxSnapshot: null }), smallSettings, seed);
+          assertEqual(retry.created, false, "Historischer Retry wurde neu angelegt");
+          assertEqual(retry.receipt.invoiceSnapshot, null, "Altbeleg wurde nachträglich klassifiziert");
+          const valid = receiptDraftFixture("valid-small-business", {
+            taxSnapshot: { status: "small-business", notice: "" },
+            items: [{ title: "Testleistung", quantity: 1, unitPrice: 39, total: 39, taxRate: 0, netTotal: 39, taxAmount: 0 }],
+            netTotal: 39, taxTotal: 0, taxGroups: [{ rate: 0, net: 39, tax: 0, gross: 39 }]
+          });
+          const result = await client.commitReceipt(valid, smallSettings, seed);
+          assertEqual(result.receipt.number, "2030-000077", "Fehlversuche hinterließen Nummernlücke");
+          assertEqual(result.receipt.taxSnapshot.notice, "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG.", "Writer speicherte keinen verbindlichen Hinweis");
+          client.closeDatabase();
+          const stored = (await client.readReceipts()).receipts.find(entry => entry.id === valid.id);
+          assertDeepEqual(stored.taxSnapshot, result.receipt.taxSnapshot, "Steuersnapshot nach Reload verändert");
+          assertEqual(stored.taxTotalCents, 0, "Kleinunternehmersteuer nach Reload ungleich null");
+        }
+      },
+      {
+        name: "COMPLIANCE-003 REWORK: Pflichttexte kommen aus Snapshots, nicht aus dem Fußtext",
+        run: async () => {
+          const notice = "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG.";
+          const source = receiptDocumentFixture({
+            invoiceSnapshot: { formatVersion: 1, audience: "consumer", kind: "invoice", serviceFrom: "2030-01-01", serviceTo: "2030-01-05", issuedOn: "2030-01-05" },
+            taxSnapshot: { status: "small-business", notice },
+            items: [{ title: "Test", quantity: 1, unitPrice: 119, total: 119, taxRate: 0, netTotal: 119, taxAmount: 0 }],
+            netTotal: 119, taxTotal: 0, total: 119, taxGroups: [],
+            receiptTextSnapshot: { thankYouText: "Danke", footerText: "Frei wählbarer Fußtext" }
+          });
+          const before = clone(source);
+          const model = documentApi.createReceiptDocumentModel(source, documentOptions());
+          assert(model.texts.footer.includes(notice), "Gesetzlicher Hinweis fehlt");
+          assert(model.texts.footer.includes("Leistungszeitraum: 01.01.2030 bis 05.01.2030"), "Strukturierter Zeitraum fehlt");
+          assert(model.texts.footer.includes("Frei wählbarer Fußtext"), "Benutzertext verloren");
+          const pdfText = visiblePdfText(await globalThis.PDFLib.PDFDocument.load(await documentApi.createPdfBytes(model)));
+          assert(pdfText.includes("Leistungszeitraum: 01.01.2030 bis 05.01.2030"), "PDF verlor strukturierten Zeitraum");
+          assert(!pdfText.includes("?Leistungszeitraum") && !pdfText.includes("?Frei"), "PDF ersetzt Zeilenumbruch durch Fragezeichen");
+          const html = documentViewApi.renderReceipt(model, { interactiveQr: false });
+          assert(html.includes("Leistungszeitraum") && html.includes("§ 19 UStG"), "HTML ohne Pflichttexte");
+          const bundle = await publicDocumentApi.createPublicBundle(model, { qrService: qrApi, baseUrl: "https://app.example.invalid/frecka/" });
+          const external = (await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi })).model;
+          assert(external.texts.footer.includes("01.01.2030") && external.texts.footer.includes("§ 19 UStG"), "Public-Beleg verlor Pflichttexte");
+          const early = clone(source);
+          early.receiptTextSnapshot.footerText = model.texts.footer;
+          assertEqual(documentApi.createReceiptDocumentModel(early, documentOptions()).texts.footer, model.texts.footer, "Früher markierter Snapshot dupliziert Pflichttexte");
+          const legacy = receiptDocumentFixture({ receiptTextSnapshot: { thankYouText: "Danke", footerText: "Historischer Fußtext" } });
+          assertEqual(documentApi.createReceiptDocumentModel(legacy, documentOptions()).texts.footer, "Historischer Fußtext", "Legacy-Beleg wurde umgeschrieben");
+          assertDeepEqual(source, before, "Projektion änderte gespeicherte Werte");
+        }
+      },
+      {
+        name: "COMPLIANCE-003: Rechnung als PDF, Public-Datenschutz und Exportdaten",
+        run: async () => {
+          const source = receiptDocumentFixture({
+            invoiceSnapshot: { formatVersion: 1, audience: "consumer", kind: "invoice", serviceFrom: "2030-01-01", serviceTo: "2030-01-05", issuedOn: "2030-01-05" },
+            receiptTextSnapshot: { thankYouText: "Danke", footerText: "Leistungszeitraum: 01.01.2030 bis 05.01.2030" }
+          });
+          const model = documentApi.createReceiptDocumentModel(source, documentOptions());
+          assertEqual(model.kind.label, "Rechnung", "Rechnung wird nicht bezeichnet");
+          const pdfText = visiblePdfText(await globalThis.PDFLib.PDFDocument.load(await documentApi.createPdfBytes(model)));
+          assert(pdfText.includes("Leistungszeitraum"), "PDF ohne Leistungszeitraum");
+          assert(pdfText.includes("Netto zu 19"), "PDF ohne Netto nach Steuersatz");
+          assert(pdfText.includes("TEST-100"), "PDF ohne gespeicherte Steuerkennung");
+          const bundle = await publicDocumentApi.createPublicBundle(model, { baseUrl: "https://app.example.invalid/frecka/", qrService: qrApi });
+          const decoded = (await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi })).model;
+          assertEqual(decoded.issuer.taxNumber, "", "Public-Link enthält Steuerkennung");
+          assert(decoded.texts.footer.includes("Gekürzte digitale Belegansicht"), "Public-Beleg beansprucht vollständige Rechnung");
+          assert(decoded.texts.footer.includes("01.01.2030"), "Public-Beleg verlor Leistungszeitraum");
+          const snapshot = completeExportSnapshotFixture("compliance003-export");
+          snapshot.stores.receipts.receipts[0].invoiceSnapshot = clone(source.invoiceSnapshot);
+          const projection = exportApi.createExportProjection(snapshot, { exportType: "tax-advisor", periodType: "custom", dateFrom: "2030-01-01", dateTo: "2030-01-31", businessAreaId: "all" });
+          const row = projection.receipts.find(entry => entry.invoiceKind === "Rechnung");
+          assert(row, "Export ohne Rechnungsform");
+          assertEqual(row.serviceFrom, "01.01.2030", "Export ohne Leistungsbeginn");
+          assertEqual(row.serviceTo, "05.01.2030", "Export ohne Leistungsende");
+        }
+      },
+      {
+        name: "COMPLIANCE-003: Centberechnung respektiert Status, Positionssatz und Nullsatz",
+        run: async () => {
+          assertDeepEqual(api.calculateReceiptTax(11900, 19, "vat"), { taxRate: 19, netCents: 10000, taxCents: 1900 }, "19-Prozent-Berechnung falsch");
+          assertDeepEqual(api.calculateReceiptTax(10700, 7, "vat"), { taxRate: 7, netCents: 10000, taxCents: 700 }, "7-Prozent-Berechnung falsch");
+          assertDeepEqual(api.calculateReceiptTax(11900, 19, "small-business"), { taxRate: 0, netCents: 11900, taxCents: 0 }, "Kleinunternehmerpreis wurde verändert");
+          assertDeepEqual(api.calculateReceiptTax(11900, 0, "vat"), { taxRate: 0, netCents: 11900, taxCents: 0 }, "Nullsatz wurde ersetzt");
+          for (const amount of [0, 1, 3, 99, 100, 119, 31000]) {
+            const result = api.calculateReceiptTax(amount, 19, "vat");
+            assertEqual(result.netCents + result.taxCents, amount, "Centsumme stimmt nicht");
+          }
+          for (const args of [[11900, 19, "undecided"], [11900, NaN, "vat"], [-1, 19, "vat"], [1.5, 19, "vat"]]) {
+            let rejected = false;
+            try { api.calculateReceiptTax(...args); } catch { rejected = true; }
+            assert(rejected, "Ungültige Steuerberechnung wurde akzeptiert");
+          }
+        }
+      },
+      {
+        name: "COMPLIANCE-003: Kleinunternehmerhinweis und Nullsteuer überleben Public-Roundtrip",
+        run: async () => {
+          const notice = "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG.";
+          const source = receiptDocumentFixture({
+            taxSnapshot: { status: "small-business", notice },
+            netTotal: 119, taxTotal: 0, total: 119,
+            netTotalCents: 11900, taxTotalCents: 0, totalCents: 11900,
+            taxGroups: [], taxBreakdown: [],
+            items: [{ title: "Prüfleistung", type: "service", quantity: 1, unitPrice: 119, originalUnitPrice: 119, total: 119, netTotal: 119, taxAmount: 0, taxRate: 0 }],
+            receiptTextSnapshot: { thankYouText: "Vielen Dank.", footerText: notice }
+          });
+          const before = clone(source);
+          const model = documentApi.createReceiptDocumentModel(source, documentOptions());
+          assertEqual(model.taxes.length, 0, "MwSt.-Gruppen auf Kleinunternehmerbeleg");
+          assertEqual(model.texts.footer, notice, "Gesetzlicher Hinweis fehlt");
+          const persistence = context.makeClient("compliance003-small-business");
+          await persistence.writeSettings(recordFixture(persistence.tenantId, "completed"));
+          const record = receiptsRecordFixture(persistence.tenantId);
+          record.receipts = [{ ...source, companyId: api.primaryCompanyIdForTenant(persistence.tenantId) }];
+          await persistence.writeReceipts(record);
+          persistence.closeDatabase();
+          const stored = (await persistence.readReceipts()).receipts[0];
+          assertEqual(stored.taxSnapshot.status, "small-business", "Steuerstatus nach Neuöffnen verloren");
+          assertEqual(stored.taxTotalCents, 0, "Persistenz änderte Steuer");
+          const storedModel = documentApi.createReceiptDocumentModel(stored, documentOptions());
+          assertEqual(storedModel.taxes.length, 0, "Persistenz führte zum MwSt.-Ausweis");
+          assertEqual(storedModel.texts.footer, notice, "Persistenz verlor Hinweis");
+          const bundle = await publicDocumentApi.createPublicBundle(model, { baseUrl: "https://app.example.invalid/frecka/", qrService: qrApi });
+          const decoded = await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi });
+          assertEqual(decoded.model.texts.footer, notice, "Hinweis fehlt im digitalen Beleg");
+          assertEqual(decoded.model.totals.taxCents, 0, "Public-Steuer ist nicht null");
+          assertEqual(decoded.model.taxes.length, 0, "Public zeigt Steuergruppen");
+          const pdf = await globalThis.PDFLib.PDFDocument.load(await documentApi.createPdfBytes(storedModel));
+          const text = visiblePdfText(pdf);
+          assert(text.includes("19 UStG"), "Hinweis fehlt im tatsächlichen PDF-Text");
+          assert(!text.includes("MwSt."), "PDF enthält Umsatzsteuerausweis");
+          assertDeepEqual(source, before, "Snapshot wurde verändert");
         }
       },
       {
@@ -7826,13 +8104,13 @@
           const receiptClient = context.makeClient("fresh-number-receipt");
           const receiptRuntime = freshRuntimeFixture(receiptClient.tenantId);
           const receiptSettings = api.snapshotSettings(receiptRuntime, "completed", receiptClient.tenantId);
+          api.activeCompanyProfile(receiptSettings).taxSettings.status = "vat";
           const emptyReceipts = api.snapshotReceipts(receiptRuntime, receiptClient.tenantId);
           const normal = await receiptClient.commitReceipt(receiptDraftFixture("fresh-receipt", {
             businessAreaId: "general",
             businessAreaSnapshot: { id: "general", label: "Geschäftsbereich", visibleName: "" },
             serviceLocationId: "location-default",
             serviceLocationSnapshot: { id: "location-default", name: "Leistungsort", street: "", zip: "", city: "" },
-            companySnapshot: { name: "", owner: "", street: "", zip: "", city: "" },
             customerId: null,
             customerSnapshot: null
           }), receiptSettings, emptyReceipts);
@@ -7853,6 +8131,7 @@
           const creditClient = context.makeClient("fresh-number-credit");
           const creditRuntime = freshRuntimeFixture(creditClient.tenantId);
           const creditSettings = api.snapshotSettings(creditRuntime, "completed", creditClient.tenantId);
+          api.activeCompanyProfile(creditSettings).taxSettings.status = "vat";
           const creditSource = await creditClient.commitReceipt(receiptDraftFixture("fresh-credit-source", {
             businessAreaId: "general",
             serviceLocationId: "location-default",
@@ -9436,7 +9715,11 @@
           await persistence.writeSettings(settings);
           await persistence.writeReceipts(receipts);
           await persistence.writeVouchers(vouchers);
-          const receipt = receiptDraftFixture("receipt-voucher-partial", { voucherReference: "vch_existing", total: 30, originalTotal: 30, paymentMethod: "Gutschein" });
+          const receipt = receiptDraftFixture("receipt-voucher-partial", {
+            voucherReference: "vch_existing", total: 30, originalTotal: 30, paymentMethod: "Gutschein",
+            items: [{ title: "Testleistung", quantity: 1, unitPrice: 30, total: 30, taxRate: 19, netTotal: 25.21, taxAmount: 4.79 }],
+            netTotal: 25.21, taxTotal: 4.79, taxGroups: [{ rate: 19, net: 25.21, tax: 4.79, gross: 30 }]
+          });
           const result = await persistence.commitVoucherRedemption(receipt, {
             voucherReference: "vch_existing", amountCents: 3000, occurredAt: "2030-01-06T10:00:00.000Z", date: "06.01.2030", time: "11:00"
           }, settings, receipts, vouchers);
@@ -9455,7 +9738,11 @@
           const settings = recordFixture(persistence.tenantId, "completed");
           const receipts = receiptsRecordFixture(persistence.tenantId);
           const vouchers = vouchersRecordFixture(persistence.tenantId);
-          const receipt = receiptDraftFixture("receipt-voucher-full", { voucherReference: "vch_existing", total: 100, originalTotal: 100, paymentMethod: "Gutschein" });
+          const receipt = receiptDraftFixture("receipt-voucher-full", {
+            voucherReference: "vch_existing", total: 100, originalTotal: 100, paymentMethod: "Gutschein",
+            items: [{ title: "Testleistung", quantity: 1, unitPrice: 100, total: 100, taxRate: 19, netTotal: 84.03, taxAmount: 15.97 }],
+            netTotal: 84.03, taxTotal: 15.97, taxGroups: [{ rate: 19, net: 84.03, tax: 15.97, gross: 100 }]
+          });
           const input = { voucherReference: "vch_existing", amountCents: 10000, occurredAt: "2030-01-06T10:00:00.000Z", date: "06.01.2030", time: "11:00" };
           const result = await persistence.commitVoucherRedemption(receipt, input, settings, receipts, vouchers);
           assertEqual(result.voucher.currentValueCents, 0, "Voll-Einlösung ließ einen Restwert zurück");

@@ -32,7 +32,10 @@
         ["Zahlungsstatus", "paymentStatus"],
         ["Zahlungsart", "paymentMethod"],
         ["Storno", "cancellation"],
-        ["Gutschrift", "credit"]
+        ["Gutschrift", "credit"],
+        ["Rechnungsform", "invoiceKind"],
+        ["Leistung von", "serviceFrom"],
+        ["Leistung bis", "serviceTo"]
       ])
     }),
     positions: Object.freeze({
@@ -562,7 +565,11 @@
       paymentStatus: paymentStatusLabel(receipt),
       paymentMethod: paymentMethodLabel(receipt),
       cancellation: cancellationLabel(receipt),
-      credit: creditLabel(receipt)
+      credit: creditLabel(receipt),
+      invoiceKind: receipt.invoiceSnapshot?.kind === "invoice" ? "Rechnung"
+        : receipt.invoiceSnapshot?.kind === "small-amount" ? "Kleinbetragsrechnung" : "",
+      serviceFrom: receipt.invoiceSnapshot?.serviceFrom ? formatDateKey(receipt.invoiceSnapshot.serviceFrom) : "",
+      serviceTo: receipt.invoiceSnapshot?.serviceTo ? formatDateKey(receipt.invoiceSnapshot.serviceTo) : ""
     }));
     const positionRows = selected.flatMap(receipt => {
       const positions = Array.isArray(receipt.positions) ? receipt.positions : Array.isArray(receipt.items) ? receipt.items : [];

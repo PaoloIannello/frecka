@@ -1,5 +1,7 @@
 # FRECKA-Exportkern Version 1
 
+COMPLIANCE-003 ergänzt lokal vorbereitet am 29. November 2026 ausschließlich drei nachgestellte Spalten in `Belege.csv`: `Rechnungsform`, `Leistung von`, `Leistung bis`. Quelle ist der gespeicherte `invoiceSnapshot`; historische Belege ohne diese Angaben bleiben dort leer. Datumsformat: `TT.MM.JJJJ`. Zeitraumfilter, bisherige Spaltenreihenfolge, Summen und Dateisatz bleiben unverändert. Das ist eine additive CSV-Erweiterung, keine Zusage einer unveränderten Spaltenanzahl. Sie gilt für beide Exporttypen. Beleg-PDFs verwenden denselben historischen Rechnungs-/Leistungskontext. Siehe [B2C-Rechnungsangaben](compliance-v1.md#compliance-003--b2c-rechnungsangaben).
+
 **Stand:** MULTI-COMPANY-004 auf Basis MULTI-COMPANY-002/003, TSE-002, SETTINGS-002, SETTINGS-001, USER-001 und EXPORT-003
 **Datenbankschema:** Version 9; zentrale Snapshotquelle mit sieben Fachstores und profilbezogenen Nummernkontexten
 **Exportformat:** `FRECKA_EXPORT`, Version 1
