@@ -2530,8 +2530,84 @@
     }));
   }
 
+  // Preparation only: these settings do not activate a tax calculation or infer
+  // eligibility from catalog rates. Missing historical settings remain missing.
+  function normalizeVoucherSettings(input) {
+    const invalid = () => { throw new PersistenceError("VOUCHER_SETTINGS_INVALID", "Bitte die Gutschein-Einrichtung und ihre fachliche Bestätigung prüfen."); };
+    if (!isPlainObject(input) || input.formatVersion !== 1
+      || !["unresolved", "single-purpose", "multi-purpose"].includes(input.treatment)
+      || !Array.isArray(input.businessAreaIds)
+      || input.businessAreaIds.some(id => typeof id !== "string" || !id.trim() || id !== id.trim())
+      || new Set(input.businessAreaIds).size !== input.businessAreaIds.length
+      || typeof input.redemptionTerms !== "string" || input.redemptionTerms.length > 2000) invalid();
+    const resolved = input.treatment !== "unresolved";
+    if (resolved && (!input.businessAreaIds.length || !input.redemptionTerms.trim()
+      || stableIso(input.confirmedAt, "") !== input.confirmedAt)) invalid();
+    if (!resolved && input.confirmedAt !== null) invalid();
+    if (input.treatment === "single-purpose") {
+      if (typeof input.taxRate !== "number" || !Number.isFinite(input.taxRate) || input.taxRate <= 0 || input.taxRate > 100) invalid();
+    } else if (input.taxRate !== null) invalid();
+    return {
+      formatVersion: 1, treatment: input.treatment, taxRate: input.taxRate,
+      businessAreaIds: [...input.businessAreaIds], redemptionTerms: input.redemptionTerms.trim(),
+      confirmedAt: resolved ? input.confirmedAt : null
+    };
+  }
+
+  function companyVoucherSettings(settings, companyId) {
+    const profile = settings.companies?.find(entry => entry.id === companyId);
+    if (!profile) throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Das Unternehmen der Gutschein-Einrichtung ist nicht verfügbar.");
+    return profile.voucherSettings === undefined
+      ? { formatVersion: 1, treatment: "unresolved", taxRate: null, businessAreaIds: [], redemptionTerms: "", confirmedAt: null }
+      : normalizeVoucherSettings(profile.voucherSettings);
+  }
+
+  function setCompanyVoucherSettings(settingsInput, companyId, input) {
+    const next = normalizeSettingsRecord(settingsInput, settingsInput, settingsInput.tenantId).record;
+    const profile = next.companies.find(entry => entry.id === companyId);
+    if (!profile) throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Das Unternehmen der Gutschein-Einrichtung ist nicht verfügbar.");
+    profile.voucherSettings = normalizeVoucherSettings(input);
+    validateCompanySettingsReferences(next);
+    return next;
+  }
+
+  function createVoucherConfigurationSnapshot(settings, companyId, recordedAt) {
+    const configuration = companyVoucherSettings(settings, companyId);
+    if (configuration.treatment === "unresolved") return null;
+    const businessAreas = configuration.businessAreaIds.map(id => {
+      const area = settings.businessAreas.find(entry => entry.id === id && entry.companyId === companyId);
+      if (!area) throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Die Gutschein-Einrichtung enthält einen fremden Geschäftsbereich.");
+      return { id: area.id, label: stringValue(area.label) };
+    });
+    const snapshot = { formatVersion: 1, companyId, configuration, businessAreas, recordedAt };
+    validateVoucherConfigurationSnapshot(snapshot, companyId);
+    return snapshot;
+  }
+
+  function validateVoucherConfigurationSnapshot(snapshot, companyId) {
+    if (!isPlainObject(snapshot) || snapshot.formatVersion !== 1 || snapshot.companyId !== companyId
+      || stableIso(snapshot.recordedAt, "") !== snapshot.recordedAt || !Array.isArray(snapshot.businessAreas)) {
+      throw new PersistenceError("VOUCHER_SETTINGS_INVALID", "Der gespeicherte Gutschein-Einrichtungssnapshot ist ungültig.");
+    }
+    const configuration = normalizeVoucherSettings(snapshot.configuration);
+    if (configuration.treatment === "unresolved" || configuration.confirmedAt > snapshot.recordedAt
+      || snapshot.businessAreas.length !== configuration.businessAreaIds.length
+      || snapshot.businessAreas.some((area, index) => !isPlainObject(area)
+        || area.id !== configuration.businessAreaIds[index] || typeof area.label !== "string")) {
+      throw new PersistenceError("VOUCHER_SETTINGS_INVALID", "Der gespeicherte Gutschein-Einrichtungssnapshot ist unvollständig.");
+    }
+  }
+
+  function voucherConfigurationStatus(voucher) {
+    if (voucher.configurationSnapshot === undefined) return "unclassified";
+    validateVoucherConfigurationSnapshot(voucher.configurationSnapshot, voucher.companyId);
+    // Recorded configuration is not proof of an executed tax event.
+    return "configuration-recorded";
+  }
+
   function normalizeVoucherEntry(voucher, fallbackTimestamp = epochIso) {
     if (!isPlainObject(voucher)) return null;
+    if (voucher.configurationSnapshot !== undefined) validateVoucherConfigurationSnapshot(voucher.configurationSnapshot, voucher.companyId);
     const reference = nullableStringId(voucher.reference);
     const code = trimmedString(voucher.code);
     const normalizedCode = normalizedVoucherCode(code);
@@ -3722,6 +3798,12 @@
         || !isPlainObject(profile.tseSettings) || !isPlainObject(profile.license)
         || !isPlainObject(profile.setup)) {
         throw new PersistenceError("COMPANY_PROFILE_INVALID", "Ein Unternehmensprofil ist unvollständig.");
+      }
+      if (profile.voucherSettings !== undefined) {
+        const configuration = normalizeVoucherSettings(profile.voucherSettings);
+        if (configuration.businessAreaIds.some(id => !settings.businessAreas?.some(area => area.id === id && area.companyId === companyId))) {
+          throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Die Gutschein-Einrichtung enthält einen fremden Geschäftsbereich.");
+        }
       }
       const normalizedReceiptSettings = normalizeReceiptSettings(profile.receiptSettings, profile.receiptSettings);
       const numbering = normalizedReceiptSettings.numbering;
@@ -6511,7 +6593,7 @@
                       "id", "companyId", "reference", "code", "issuedValueCents", "createdAt", "saleReceipt",
                       "businessAreaId", "serviceLocationId",
                       "companySnapshot", "brandingSnapshot", "businessAreaSnapshot", "serviceLocationSnapshot",
-                      "customerSnapshot", "contextSnapshot", "presentationSnapshot"
+                      "customerSnapshot", "contextSnapshot", "presentationSnapshot", "configurationSnapshot"
                     ];
                     if (immutableFields.some(field => JSON.stringify(previous[field]) !== JSON.stringify(nextVoucher[field]))) {
                       throw new PersistenceError("VOUCHER_SNAPSHOT_IMMUTABLE", "Gutscheinstammdaten und Verkaufssnapshots dürfen nach dem Verkauf nicht verändert werden.");
@@ -6627,6 +6709,13 @@
         const existingProfile = existingById.get(companyId);
         const requestedProfile = requestedById.get(companyId);
         const baseProfile = mergePreservingUnknown(existingProfile || requestedProfile, requestedProfile || existingProfile);
+        // Receipt completion must not edit voucher configuration. Use the
+        // profile read inside this transaction, including an explicit reset
+        // or the absence of configuration on a historical profile.
+        if (existingProfile) {
+          if (existingProfile.voucherSettings === undefined) delete baseProfile.voucherSettings;
+          else baseProfile.voucherSettings = cloneSafe(existingProfile.voucherSettings);
+        }
         const existingReceiptSettings = normalizeReceiptSettings(existingProfile?.receiptSettings, existingProfile?.receiptSettings);
         const requestedReceiptSettings = normalizeReceiptSettings(requestedProfile?.receiptSettings, requestedProfile?.receiptSettings);
         const authoritative = existingProfile ? existingReceiptSettings : requestedReceiptSettings;
@@ -7055,8 +7144,18 @@
                   if (nullableStringId(input.companyId) && input.companyId !== preparedReceipt.receipt.companyId) {
                     throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Gutschein und Verkaufsbeleg gehören zu unterschiedlichen Unternehmensprofilen.");
                   }
+                  const configurationSnapshot = createVoucherConfigurationSnapshot(
+                    preparedReceipt.settingsRecord, preparedReceipt.receipt.companyId, preparedReceipt.receipt.completedAt
+                  );
+                  if (input.configurationSnapshot !== undefined) {
+                    validateVoucherConfigurationSnapshot(input.configurationSnapshot, preparedReceipt.receipt.companyId);
+                    if (!sameSerializableValue(input.configurationSnapshot, configurationSnapshot)) {
+                      throw new PersistenceError("VOUCHER_SETTINGS_INVALID", "Der Verkaufssnapshot stimmt nicht mit der Gutschein-Einrichtung überein.");
+                    }
+                  }
                   voucher = normalizeVoucherEntry({
                     ...input,
+                    configurationSnapshot: configurationSnapshot || undefined,
                     companyId: preparedReceipt.receipt.companyId,
                     saleReceipt: {
                       ...(isPlainObject(input.saleReceipt) ? input.saleReceipt : {}),
@@ -7952,6 +8051,11 @@
     createSettingsPersistence,
     snapshotSettings,
     normalizeSettingsRecord,
+    normalizeVoucherSettings,
+    companyVoucherSettings,
+    setCompanyVoucherSettings,
+    createVoucherConfigurationSnapshot,
+    voucherConfigurationStatus,
     mergeActiveCompanySettings,
     createCompanyProfileSettings,
     normalizeReceiptProfileCode,

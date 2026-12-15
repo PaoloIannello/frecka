@@ -83,6 +83,17 @@ Die nächsten Compliance-Blöcke sind:
 
 Diese Reihenfolge ist eine Dokumentationsentscheidung. Keiner der Folgeblöcke wird durch COMPLIANCE-002 implementiert oder als erledigt markiert.
 
+## COMPLIANCE-004B – vorbereitete Gutschein-Konfiguration
+
+Stand: 7. Dezember 2026, ausschließlich lokale technische Vorbereitung. Geplant sind Einzweck- und Mehrzweckabläufe; dieser Block aktiviert keinen davon und stellt keine steuerliche Freigabe dar.
+
+- Optionale zentrale Quelle: `settings.companies[].voucherSettings` v1. Enthalten sind `treatment` (`unresolved`, `single-purpose`, `multi-purpose`), `taxRate`, feste `businessAreaIds`, `redemptionTerms` und `confirmedAt`. Einzweck erlaubt hier nur einen positiven bestätigten Satz; Mehrzweck und ungeklärt besitzen keinen pauschalen Satz. Keine automatische Ableitung aus Branche, Standardsteuersatz oder Steuernummer.
+- Unternehmensfremde Geschäftsbereiche, unvollständige Bestätigungen und unbekannte Formatversionen werden abgewiesen. Fehlende alte Einstellungen werden nicht automatisch ergänzt oder gespeichert; der reine Resolver liefert dafür `unresolved`.
+- Bei einem neuen Verkauf wird eine vorhandene bestätigte Konfiguration im bestehenden atomaren Abschluss als `voucher.configurationSnapshot` v1 festgehalten: Unternehmens-ID, Konfiguration, feste Bereichs-IDs/-Bezeichnungen und Aufzeichnungszeit. Die bestehenden Aussteller-/Steuernummern-/Orts-Snapshots bleiben die Quelle der übrigen historischen Daten. Nachträgliche Änderungen des Konfigurationssnapshots sind im Gutschein-Schreibweg gesperrt.
+- Dieser Snapshot bedeutet nur `configuration-recorded`, nicht „steuerlich korrekt verarbeitet“. Ohne Snapshot lautet der ausschließlich abgeleitete Zustand `unclassified`; Altgutscheine erhalten kein neues Feld, keine Umklassifizierung und keine neue Einlösungssperre. Es gibt noch keine neue Oberfläche und keine Möglichkeit für Endnutzer, die vorbereitete Konfiguration zu aktivieren.
+- Verkaufsteuer, Einlösungssteuer, Gültigkeitsdurchsetzung, Dokumenthinweise und Exporttrennung bleiben Folgeschritte. Insbesondere darf eine vorbereitete Einzweck-Konfiguration nicht als bereits funktionierender Einzweck-Steuerablauf produktiv freigegeben werden. Bestehende technische Gutscheinabläufe bleiben unverändert und erhalten dadurch keine fachliche Freigabe.
+- Persistenz, vollständiger Tenant-Snapshot, Verschlüsselung und Restore transportieren die optionalen Felder über die bestehenden Wege. Kein neuer Store, keine Schemaänderung, keine automatische Migration. Keine zusätzlichen Spalten oder neue Berechnung im Export; die explizite Exportdarstellung folgt separat.
+
 ## COMPLIANCE-003 – erster Implementierungsschritt
 
 Stand: 29. November 2026; lokal vorbereitet, nicht veröffentlicht. Dieser Schritt schließt COMPLIANCE-003 noch nicht ab und erteilt keine Rechnungs-/Produktivfreigabe.

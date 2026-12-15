@@ -6096,6 +6096,152 @@
         }
       },
       {
+        name: "COMPLIANCE-004B: Ungeklärte Konfiguration ist flüchtiger Standard, keine Altbestandsänderung",
+        run: async () => {
+          const settings = recordFixture("voucher-configuration-legacy", "completed");
+          const before = clone(settings);
+          const companyId = settings.activeCompanyId;
+          assertEqual(api.companyVoucherSettings(settings, companyId).treatment, "unresolved", "Fehlende Einrichtung wurde automatisch klassifiziert");
+          assertEqual(api.createVoucherConfigurationSnapshot(settings, companyId, "2030-01-05T12:00:00.000Z"), null, "Ungeklärte Einrichtung erzeugte Snapshot");
+          assertEqual(api.voucherConfigurationStatus(voucherDraftFixture()), "unclassified", "Altgutschein wurde klassifiziert");
+          assertDeepEqual(settings, before, "Lesen änderte historische Einstellungen");
+          const unresolved = { formatVersion: 1, treatment: "unresolved", taxRate: null, businessAreaIds: [], redemptionTerms: "", confirmedAt: null };
+          assertDeepEqual(api.normalizeVoucherSettings(unresolved), unresolved, "Ungeklärter Zustand nicht speicherbar");
+        }
+      },
+      {
+        name: "COMPLIANCE-004B: Konfiguration validiert Typ, Grenzen und Unternehmenszuordnung",
+        run: async () => {
+          const settings = recordFixture("voucher-configuration-validation", "completed");
+          const companyId = settings.activeCompanyId;
+          const input = { formatVersion: 1, treatment: "single-purpose", taxRate: 19, businessAreaIds: ["hair"], redemptionTerms: "  Nur bestätigtes inländisches Angebot mit 19 %.  ", confirmedAt: "2030-01-01T10:00:00.000Z" };
+          const before = clone(settings);
+          const next = api.setCompanyVoucherSettings(settings, companyId, input);
+          assertEqual(api.companyVoucherSettings(next, companyId).redemptionTerms, input.redemptionTerms.trim(), "Bedingungen nicht getrimmt");
+          assertDeepEqual(settings, before, "Setter änderte Eingabe");
+          for (const changes of [{ formatVersion: 2 }, { treatment: "other" }, { taxRate: 0 }, { taxRate: -1 }, { taxRate: "19" }, { taxRate: NaN }, { taxRate: 101 }, { confirmedAt: null }, { confirmedAt: "ungültig" }, { businessAreaIds: [] }, { businessAreaIds: ["hair", "hair"] }, { redemptionTerms: " " }, { redemptionTerms: "x".repeat(2001) }]) {
+            assertThrows(() => api.normalizeVoucherSettings({ ...input, ...changes }), "VOUCHER_SETTINGS_INVALID", "Ungültige Einrichtung");
+          }
+          assertThrows(() => api.normalizeVoucherSettings({ ...input, treatment: "multi-purpose" }), "VOUCHER_SETTINGS_INVALID", "Mehrzweck mit pauschalem Steuersatz");
+          const multi = api.setCompanyVoucherSettings(settings, companyId, { ...input, treatment: "multi-purpose", taxRate: null });
+          assertEqual(api.companyVoucherSettings(multi, companyId).taxRate, null, "Mehrzweck erhielt Standardsteuersatz");
+          const two = api.createCompanyProfileSettings(settings, { profileCode: "OTHER", company: { owner: "Andere Person", street: "Weg", houseNumber: "2", zip: "12345", city: "Ort" } }, settings.tenantId);
+          assertThrows(() => api.setCompanyVoucherSettings(two, two.activeCompanyId, input), "COMPANY_REFERENCE_INVALID", "Fremde Geschäftsbereiche");
+          assertThrows(() => api.setCompanyVoucherSettings(two, "missing-company", input), "COMPANY_REFERENCE_INVALID", "Fehlendes Unternehmen");
+        }
+      },
+      {
+        name: "COMPLIANCE-004B: Einstellungen überleben Speichern, Laufzeitprojektion, Backup und Restore",
+        run: async () => {
+          const client = context.makeClient("voucher-configuration-backup");
+          const snapshot = completeTenantSnapshotFixture(client.tenantId);
+          const companyId = snapshot.stores.settings.activeCompanyId;
+          const configuration = { formatVersion: 1, treatment: "multi-purpose", taxRate: null, businessAreaIds: ["hair", "coaching"], redemptionTerms: "Bestätigtes Angebot in den genannten Bereichen.", confirmedAt: "2030-01-01T10:00:00.000Z" };
+          snapshot.stores.settings = api.setCompanyVoucherSettings(snapshot.stores.settings, companyId, configuration);
+          await client.restoreTenantSnapshot(snapshot);
+          client.closeDatabase();
+          let stored = await client.readSettings();
+          assertDeepEqual(api.companyVoucherSettings(stored, companyId), configuration, "Reload verlor Konfiguration");
+          stored = api.mergeActiveCompanySettings(stored, runtimeFixture(), "completed", client.tenantId);
+          await client.writeSettings(stored);
+          assertDeepEqual(api.companyVoucherSettings(await client.readSettings(), companyId), configuration, "Bestehender Laufzeit-Speicherweg verlor Konfiguration");
+          const backup = await client.exportTenantSnapshot();
+          const encrypted = await backupApi.encryptTenantSnapshot(backup, "Test-Sicherungskennwort 2030");
+          const decoded = await backupApi.decryptTenantSnapshot(encrypted, "Test-Sicherungskennwort 2030");
+          await client.writeSettings(api.setCompanyVoucherSettings(stored, companyId, { ...configuration, treatment: "unresolved", businessAreaIds: [], redemptionTerms: "", confirmedAt: null }));
+          await client.restoreTenantSnapshot(decoded);
+          assertDeepEqual(api.companyVoucherSettings(await client.readSettings(), companyId), configuration, "Restore verlor Konfiguration");
+        }
+      },
+      {
+        name: "COMPLIANCE-004B: Verkauf friert Konfiguration ein, ohne Steuerablauf zu aktivieren",
+        run: async () => {
+          const client = context.makeClient("voucher-configuration-sale");
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          const companyId = initial.stores.settings.activeCompanyId;
+          const configuration = { formatVersion: 1, treatment: "single-purpose", taxRate: 19, businessAreaIds: ["hair"], redemptionTerms: "Bestätigte Einlösebedingungen.", confirmedAt: "2030-01-01T10:00:00.000Z" };
+          initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, companyId, configuration);
+          await client.restoreTenantSnapshot(initial);
+          const historical = clone((await client.readVouchers()).vouchers);
+          const voucher = voucherDraftFixture("configuration-sale", { reference: "vch_configuration_sale", code: "FRKA-CONF-0001" });
+          const result = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+          const frozen = clone(result.voucher.configurationSnapshot);
+          assertDeepEqual(frozen.configuration, configuration, "Verkauf verlor Konfiguration");
+          assertEqual(frozen.companyId, companyId, "Snapshot verlor Unternehmen");
+          assertEqual(frozen.businessAreas[0].label, "Friseur", "Historische Bereichsbezeichnung fehlt");
+          assertEqual(api.voucherConfigurationStatus(result.voucher), "configuration-recorded", "Konfiguration nicht erkennbar");
+          assertEqual(result.receipt.taxTotalCents, 0, "Vorbereitungsblock änderte Steuerberechnung");
+          assert(!result.receipt.taxSnapshot, "Vorbereitung behauptet ausgeführten Steuerablauf");
+          const changed = api.setCompanyVoucherSettings(result.settingsRecord, companyId, { ...configuration, treatment: "multi-purpose", taxRate: null, businessAreaIds: ["coaching"] });
+          changed.businessAreas.find(area => area.id === "hair").label = "Neuer Name";
+          await client.writeSettings(changed);
+          client.closeDatabase();
+          const reloaded = await client.readVouchers();
+          assertDeepEqual(reloaded.vouchers.find(entry => entry.id === voucher.id).configurationSnapshot, frozen, "Einstellungsänderung schrieb Snapshot um");
+          historical.forEach(old => assertDeepEqual(reloaded.vouchers.find(entry => entry.id === old.id), old, "Altgutschein wurde verändert"));
+          const forged = clone(reloaded);
+          forged.vouchers.find(entry => entry.id === voucher.id).configurationSnapshot.configuration.redemptionTerms = "Nachträglich geändert";
+          await assertRejects(() => client.writeVouchers(forged), "VOUCHER_SNAPSHOT_IMMUTABLE", "Nachträgliche Snapshotänderung");
+          const portable = await client.exportTenantSnapshot();
+          await client.restoreTenantSnapshot(portable);
+          assertDeepEqual((await client.readVouchers()).vouchers.find(entry => entry.id === voucher.id).configurationSnapshot, frozen, "Restore verlor Verkaufssnapshot");
+          assertEqual((await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, changed, result.receiptsRecord, result.vouchersRecord)).created, false, "Wiederholter Verkauf dupliziert Snapshot");
+        }
+      },
+      {
+        name: "COMPLIANCE-004B: Ungültiger Verkaufssnapshot verbraucht weder Nummer noch Daten",
+        run: async () => {
+          const client = context.makeClient("voucher-configuration-invalid");
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          await client.restoreTenantSnapshot(initial);
+          const before = await client.exportTenantSnapshot();
+          const voucher = voucherDraftFixture("invalid-configuration-sale", { configurationSnapshot: { formatVersion: 2 } });
+          await assertRejects(() => client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers), "VOUCHER_SETTINGS_INVALID", "Ungültiger Snapshot");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Fehler änderte Daten oder Nummern");
+        }
+      },
+      ...["voucher-sale", "receipt"].flatMap(mode => ["updated", "unresolved", "missing"].map(storedState => ({
+        name: `COMPLIANCE-004B: Veraltete Einstellungen überschreiben gespeicherte Konfiguration nicht (${mode}/${storedState})`,
+        run: async () => {
+          const client = context.makeClient(`voucher-configuration-stale-${mode}-${storedState}`);
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          const companyId = initial.stores.settings.activeCompanyId;
+          const oldConfiguration = { formatVersion: 1, treatment: "single-purpose", taxRate: 19, businessAreaIds: ["hair"], redemptionTerms: "Veraltete Einrichtung A", confirmedAt: "2030-01-01T10:00:00.000Z" };
+          const staleSettings = api.setCompanyVoucherSettings(initial.stores.settings, companyId, oldConfiguration);
+          const staleBefore = clone(staleSettings);
+          if (storedState !== "missing") {
+            initial.stores.settings = api.setCompanyVoucherSettings(staleSettings, companyId, storedState === "updated"
+              ? { ...oldConfiguration, treatment: "multi-purpose", taxRate: null, businessAreaIds: ["hair", "coaching"], redemptionTerms: "Neue Einrichtung B", confirmedAt: "2030-01-02T10:00:00.000Z" }
+              : { formatVersion: 1, treatment: "unresolved", taxRate: null, businessAreaIds: [], redemptionTerms: "", confirmedAt: null });
+          }
+          await client.restoreTenantSnapshot(initial);
+          const before = await client.exportTenantSnapshot();
+          const expected = clone(api.activeCompanyProfile(before.stores.settings));
+          const voucher = voucherDraftFixture(`stale-${storedState}`, { reference: `vch_stale_${storedState}`, code: `FRKA-STAL-${storedState.toUpperCase()}` });
+          const draft = mode === "voucher-sale" ? voucherSaleReceiptFixture(voucher) : receiptDraftFixture(`normal-stale-${storedState}`);
+          const commit = () => mode === "voucher-sale"
+            ? client.commitVoucherSale(draft, voucher, staleSettings, initial.stores.receipts, initial.stores.vouchers)
+            : client.commitReceipt(draft, staleSettings, initial.stores.receipts);
+          const result = await commit();
+          assertEqual(result.created, true, "Abschluss schlug unerwartet fehl");
+          assertDeepEqual(api.activeCompanyProfile(result.settingsRecord).voucherSettings, expected.voucherSettings, "Rückgabe enthält veraltete Konfiguration");
+          assertEqual(result.receipt.number, "2030-000077", "Nummer wurde nicht genau einmal vergeben");
+          if (mode === "voucher-sale") {
+            if (storedState === "updated") assertDeepEqual(result.voucher.configurationSnapshot.configuration, expected.voucherSettings, "Snapshot verwendet alte statt gespeicherte Konfiguration");
+            else assert(!hasOwn(result.voucher, "configurationSnapshot"), "Zurückgesetzte oder fehlende Einrichtung wurde wiederbelebt");
+          }
+          client.closeDatabase();
+          const after = await client.exportTenantSnapshot();
+          assertDeepEqual(api.activeCompanyProfile(after.stores.settings).voucherSettings, expected.voucherSettings, "Persistierte Konfiguration wurde überschrieben");
+          if (storedState === "missing") assert(!hasOwn(api.activeCompanyProfile(after.stores.settings), "voucherSettings"), "Fehlende Konfiguration wurde durch Belegabschluss angelegt");
+          before.stores.receipts.receipts.forEach(old => assertDeepEqual(after.stores.receipts.receipts.find(entry => entry.id === old.id), old, "Historischer Beleg verändert"));
+          before.stores.vouchers.vouchers.forEach(old => assertDeepEqual(after.stores.vouchers.vouchers.find(entry => entry.id === old.id), old, "Historischer Gutschein verändert"));
+          assertDeepEqual(staleSettings, staleBefore, "Aufruferdaten wurden mutiert");
+          assertEqual((await commit()).created, false, "Wiederholter Abschluss war nicht idempotent");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, after.stores, "Wiederholung änderte gespeicherte Daten");
+        }
+      }))),
+      {
         name: "COMPLIANCE-003: B2C-Pflichtangaben, 250-Euro-Grenze und Leistungszeitraum",
         run: async () => {
           const fixture = receiptDocumentFixture();
