@@ -94,6 +94,16 @@ Stand: 7. Dezember 2026, ausschließlich lokale technische Vorbereitung. Geplant
 - Verkaufsteuer, Einlösungssteuer, Gültigkeitsdurchsetzung, Dokumenthinweise und Exporttrennung bleiben Folgeschritte. Insbesondere darf eine vorbereitete Einzweck-Konfiguration nicht als bereits funktionierender Einzweck-Steuerablauf produktiv freigegeben werden. Bestehende technische Gutscheinabläufe bleiben unverändert und erhalten dadurch keine fachliche Freigabe.
 - Persistenz, vollständiger Tenant-Snapshot, Verschlüsselung und Restore transportieren die optionalen Felder über die bestehenden Wege. Kein neuer Store, keine Schemaänderung, keine automatische Migration. Keine zusätzlichen Spalten oder neue Berechnung im Export; die explizite Exportdarstellung folgt separat.
 
+## COMPLIANCE-004C – Gutschein-Einrichtung in Einstellungen
+
+Stand: 15. Dezember 2026, lokal vorbereitet. `Einstellungen → Gutscheine` macht ausschließlich die in 004B eingeführte Konfiguration des aktiven Unternehmens bearbeitbar. Es gibt keine zusätzliche Hauptnavigation und kein zweites Datenmodell.
+
+- Auswahl: noch ungeklärt, Einzweck (Steuer beim Verkauf), Mehrzweck (Steuer bei Einlösung). Kein Steuersatz wird automatisch aus dem Unternehmensstandard übernommen. Nur Geschäftsbereiche desselben Unternehmens werden angeboten; Gültigkeit wird durch einzeln ausgewählte IDs festgelegt, nicht dynamisch auf zukünftige Bereiche erweitert.
+- Für bestätigte Angaben sind Geschäftsbereiche, Einlösebedingungen und eine ausdrückliche fachliche Bestätigung nötig; bei Einzweck zusätzlich ein positiver Satz. Die Bestätigung ersetzt keine richtige Einordnung. Für ungeklärten Steuerstatus und Kleinunternehmer wird eine bestätigte Einrichtung dieses begrenzten Ablaufs noch nicht angeboten; der ungeklärte Zustand kann gespeichert werden.
+- Speicherung erfolgt über den vorhandenen Settings-Schreibweg. Laufzeitdaten werden erst nach erfolgreichem Schreiben übernommen. Fehler erhalten Eingaben und Bestätigung; erneutes Speichern ist möglich. Während des Schreibens greifen die bestehenden Bedien-/Navigationssperren. Rücksetzen auf ungeklärt entfernt den Bestätigungszeitpunkt, nicht historische Gutschein-Snapshots.
+- Die Seite kennzeichnet den Stand ausdrücklich als Vorbereitung ohne aktivierte steuerliche Verarbeitung. 004C führt weder eine Verkaufssperre bei ungeklärter Einrichtung noch neue Verkaufs-/Einlösungssteuer, Einlösebeschränkungen, Dokumentausgaben oder Exportberechnungen ein. Eine steuerliche Betriebsfreigabe folgt daraus nicht. Diese Folgeschritte müssen abgeschlossen sein, bevor die Einrichtung als nutzbarer steuerlicher Gutscheinablauf veröffentlicht wird.
+- Bestehende Gutscheine, Belege und Nummern bleiben unverändert. Backup/Restore verwenden die bereits getestete zentrale Konfiguration. Keine neuen Stores, Schema-/Versions-/Service-Worker-Änderungen oder Abhängigkeiten.
+
 ## COMPLIANCE-003 – erster Implementierungsschritt
 
 Stand: 29. November 2026; lokal vorbereitet, nicht veröffentlicht. Dieser Schritt schließt COMPLIANCE-003 noch nicht ab und erteilt keine Rechnungs-/Produktivfreigabe.

@@ -227,7 +227,7 @@
   const appUpdateMessage = document.getElementById("appUpdateMessage");
   const appUpdateLater = document.getElementById("appUpdateLater");
   const appUpdateAction = document.getElementById("appUpdateAction");
-  const flowRoutes = new Set(["catalog", "edit-cart", "checkout", "customer-picker", "customer-new", "customer-edit", "customer-detail", "receipt-success", "receipt-preview", "receipt-detail", "receipt-credit", "voucher-detail", "voucher-preview", "voucher-sale", "voucher-sale-success", "qr-not-found", "settings-company", "settings-user", "settings-license", "settings-location", "settings-operations", "settings-taxes", "settings-payments", "settings-business-areas", "settings-catalog", "settings-help", "settings-backup", "settings-export", "settings-update", "settings-tse", "setup-wizard"]);
+  const flowRoutes = new Set(["catalog", "edit-cart", "checkout", "customer-picker", "customer-new", "customer-edit", "customer-detail", "receipt-success", "receipt-preview", "receipt-detail", "receipt-credit", "voucher-detail", "voucher-preview", "voucher-sale", "voucher-sale-success", "qr-not-found", "settings-company", "settings-user", "settings-license", "settings-location", "settings-operations", "settings-taxes", "settings-payments", "settings-vouchers", "settings-business-areas", "settings-catalog", "settings-help", "settings-backup", "settings-export", "settings-update", "settings-tse", "setup-wizard"]);
   const validRoutes = new Set(["home", "receipts", "customers", "vouchers", "settings", ...flowRoutes]);
 
   const escapeHtml = value => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#039;");
@@ -982,7 +982,7 @@
     console.error(`[FRECKA] ${operation}: ${error?.code || error?.name || "UNKNOWN"}`);
   }
 
-  async function persistCurrentSettings(includeCatalog = false) {
+  async function persistCurrentSettings(includeCatalog = false, preparedSettings = null) {
     if (!persistence?.snapshotSettings || !persistence?.normalizeSettingsRecord || !persistence?.writeSettings || !defaultSettingsRecord) {
       const error = new Error("Lokale Speicherung ist derzeit nicht verfügbar.");
       error.name = "PersistenceUnavailableError";
@@ -993,7 +993,7 @@
     pendingSettingsWrites += 1;
     setSettingsWritePending(true);
     try {
-      const snapshot = currentSettingsSnapshot();
+      const snapshot = preparedSettings || currentSettingsSnapshot();
       const normalizedRecord = persistence.normalizeSettingsRecord(snapshot, defaultSettingsRecord, persistence.tenantId).record;
       const catalogRecord = includeCatalog ? persistence.normalizeCatalogRecord(
         persistence.snapshotCatalog(data, persistence.tenantId), defaultCatalogRecord,
@@ -4384,6 +4384,7 @@
     { id: "settings-license", icon: "✓", title: "Lizenz & Gerät", note: "Lizenz und aktuell zugeordnetes Gerät", available: true },
     { id: "settings-location", icon: "⌖", title: "Leistungsorte", note: "Orte, Zuordnungen und Standards", available: true },
     { id: "settings-operations", icon: "%", title: "Betrieb", note: "Zahlungsarten, Steuern und Belegvorgaben", available: true },
+    { id: "settings-vouchers", icon: "◇", title: "Gutscheine", note: "Gültigkeit und steuerliche Einrichtung vorbereiten", available: true },
     { id: "settings-business-areas", icon: "◇", title: "Geschäftsbereiche", note: "Fachbereiche, Branding und Leistungsorte", available: true },
     { id: "settings-catalog", icon: "≡", title: "Leistungen & Produkte", note: "Katalog je Geschäftsbereich verwalten", available: true },
     { id: "settings-help", icon: "?", title: "Hilfe & Lernen", note: "Erste Schritte und häufige Fragen", available: true },
@@ -5214,6 +5215,103 @@
       ${notice}
       ${content}
     </section>`;
+  }
+
+  function renderVoucherSettings() {
+    const companyId = activeCompanyId();
+    const configuration = persistence.companyVoucherSettings(currentSettingsRecord, companyId);
+    const areas = data.businessAreas.filter(area => area.companyId === companyId);
+    const rates = [...new Set([
+      ...data.taxSettings.rates.filter(rate => rate.active !== false).map(rate => Number(rate.rate)),
+      configuration.taxRate
+    ].filter(rate => Number.isFinite(rate) && rate > 0 && rate <= 100))];
+    const single = configuration.treatment === "single-purpose";
+    const resolved = configuration.treatment !== "unresolved";
+    mainContent.innerHTML = `<section class="flow-page settings-form-page page-enter">
+      <div class="flow-head compact-flow-head">
+        <button class="button button-back" type="button" data-route="settings"><span aria-hidden="true">←</span> Zurück</button>
+        <p class="eyebrow">Einstellungen</p><h1 class="flow-title">Gutscheine</h1>
+        <p class="page-copy">Nur für ${escapeHtml(companyDisplayName(data.company))}. Keine Gültigkeit in anderen Unternehmensprofilen.</p>
+      </div>
+      <p class="settings-save-notice" id="voucherSettingsStage">Vorbereitung: Diese Einstellungen werden gespeichert, aktivieren aber noch keinen neuen steuerlichen Gutscheinablauf. Verkauf, Einlösung und deren Steuerberechnung sind noch nicht umgestellt. Keine steuerliche Betriebsfreigabe.</p>
+      <div id="voucherSettingsNotice" class="settings-save-notice" role="status" tabindex="-1" hidden></div>
+      <form id="voucherSettingsForm" class="settings-form" data-company-id="${escapeHtml(companyId)}" novalidate>
+        <section class="settings-form-card settings-single-column">
+          <h2>Wo gelten deine Gutscheine?</h2>
+          <fieldset class="settings-option-list"><legend>Geschäftsbereiche dieses Unternehmens</legend>
+            ${areas.map(area => `<label><input type="checkbox" name="businessAreaIds" value="${escapeHtml(area.id)}" ${configuration.businessAreaIds.includes(area.id) ? "checked" : ""}><span>${escapeHtml(area.label)}${area.active === false ? " · Deaktiviert" : ""}</span></label>`).join("")}
+          </fieldset>
+          <p class="settings-neutral-note">Wähle die erlaubten Bereiche einzeln. Neue Geschäftsbereiche werden nicht automatisch ergänzt. Bestehende Gutscheine ändern sich nicht.</p>
+        </section>
+        <section class="settings-form-card settings-single-column">
+          <h2>Steuerliche Einrichtung</h2>
+          <label class="setting-field full"><span>Welche Behandlung wurde fachlich geklärt?</span><select name="treatment" id="voucherTreatment">
+            <option value="unresolved" ${!resolved ? "selected" : ""}>Noch nicht fachlich geklärt</option>
+            <option value="single-purpose" ${single ? "selected" : ""}>Beim Verkauf versteuern – Einzweckgutschein</option>
+            <option value="multi-purpose" ${configuration.treatment === "multi-purpose" ? "selected" : ""}>Bei Einlösung versteuern – Mehrzweckgutschein</option>
+          </select></label>
+          <p class="settings-neutral-note">Einzweck: Leistungsort und geschuldete Steuer stehen bei Ausstellung fest. Mehrzweck: Die geschuldete Steuer steht erst bei Einlösung fest. Die Auswahl muss zu den tatsächlichen Einlösebedingungen passen; ein Geldbetrag oder der Standardsteuersatz allein entscheidet das nicht. Kläre Unsicherheiten mit deiner Steuerberatung.</p>
+          <label class="setting-field full" data-voucher-rate ${single ? "" : "hidden"}><span>Fachlich bestätigter Steuersatz</span><select name="taxRate" ${single ? "" : "disabled"}><option value="">Bitte auswählen</option>${rates.map(rate => `<option value="${rate}" ${configuration.taxRate === rate ? "selected" : ""}>${escapeHtml(rate)} %</option>`).join("")}</select><small>Keine automatische Übernahme des Unternehmens-Standardsteuersatzes. Dieser vorbereitete Einzweckumfang unterstützt nur einen positiven Steuersatz.</small></label>
+          <label class="setting-field full"><span>Einlösebedingungen</span><textarea name="redemptionTerms" rows="4" maxlength="2000" placeholder="Welche Leistungen oder Produkte sind einlösbar?">${escapeHtml(configuration.redemptionTerms)}</textarea><small>Für eine fachlich bestätigte Einrichtung erforderlich. Nicht automatisch aus dem Katalog abgeleitet.</small></label>
+          <label class="company-location-toggle" data-voucher-confirmation ${resolved ? "" : "hidden"}><input type="checkbox" name="confirmConfiguration" ${resolved ? "" : "disabled"}><span>Ich habe die Gutscheinart, die Einlösebedingungen und gegebenenfalls den Steuersatz für dieses Unternehmen fachlich geklärt.</span></label>
+          <p class="settings-neutral-note" id="voucherSettingsStatus">Gespeicherter Stand: ${resolved ? "Bestätigte Konfiguration; steuerlicher Ablauf noch nicht aktiviert." : "Noch ungeklärt. Es wird keine Gutscheinart automatisch festgelegt."}${configuration.confirmedAt ? ` Bestätigt am ${escapeHtml(formatGermanDateTime({ iso: configuration.confirmedAt }))}.` : ""}</p>
+        </section>
+        <button class="button button-primary settings-save" type="submit">Einrichtung speichern</button>
+      </form>
+    </section>`;
+    const form = document.getElementById("voucherSettingsForm");
+    form.elements.treatment.addEventListener("change", () => {
+      const treatment = form.elements.treatment.value;
+      form.querySelector("[data-voucher-rate]").hidden = treatment !== "single-purpose";
+      form.elements.taxRate.disabled = treatment !== "single-purpose";
+      form.querySelector("[data-voucher-confirmation]").hidden = treatment === "unresolved";
+      form.elements.confirmConfiguration.disabled = treatment === "unresolved";
+      form.elements.confirmConfiguration.checked = false;
+    });
+    form.addEventListener("input", event => {
+      if (event.target.name !== "confirmConfiguration") form.elements.confirmConfiguration.checked = false;
+    });
+  }
+
+  async function saveVoucherSettingsForm(form) {
+    if (pendingSettingsWrites) return;
+    const companyId = form.dataset.companyId;
+    const notice = document.getElementById("voucherSettingsNotice");
+    const showNotice = (message, isError) => {
+      if (!form.isConnected || activeCompanyId() !== companyId) return;
+      notice.hidden = false;
+      notice.classList.toggle("is-error", isError);
+      notice.setAttribute("role", isError ? "alert" : "status");
+      notice.textContent = message;
+      if (isError) notice.focus({ preventScroll: true });
+    };
+    try {
+      if (companyId !== activeCompanyId()) throw new Error("Unternehmenskontext geändert");
+      const values = new FormData(form);
+      const treatment = String(values.get("treatment"));
+      const resolved = treatment !== "unresolved";
+      if (resolved && !values.getAll("businessAreaIds").length) { showNotice("Bitte mindestens einen Geschäftsbereich auswählen.", true); return; }
+      if (resolved && !String(values.get("redemptionTerms") || "").trim()) { showNotice("Bitte die fachlich geklärten Einlösebedingungen angeben.", true); return; }
+      if (resolved && data.taxSettings.status !== "vat") { showNotice("Für deinen Steuerstatus ist dieser vorbereitete Gutscheinablauf noch nicht freigegeben. Du kannst die Einrichtung als ungeklärt speichern.", true); return; }
+      if (treatment === "single-purpose" && !values.get("taxRate")) { showNotice("Bitte den fachlich bestätigten Steuersatz auswählen.", true); return; }
+      if (resolved && !values.has("confirmConfiguration")) { showNotice("Bitte die fachliche Klärung ausdrücklich bestätigen.", true); return; }
+      const prepared = persistence.setCompanyVoucherSettings(currentSettingsSnapshot(), companyId, {
+        formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? Number(values.get("taxRate")) : null,
+        businessAreaIds: values.getAll("businessAreaIds"), redemptionTerms: String(values.get("redemptionTerms") || ""),
+        confirmedAt: resolved ? new Date().toISOString() : null
+      });
+      await persistCurrentSettings(false, prepared);
+      if (!form.isConnected || activeCompanyId() !== companyId) return;
+      const saved = persistence.companyVoucherSettings(currentSettingsRecord, companyId);
+      form.elements.redemptionTerms.value = saved.redemptionTerms;
+      form.elements.confirmConfiguration.checked = false;
+      document.getElementById("voucherSettingsStatus").textContent = saved.treatment === "unresolved"
+        ? "Gespeicherter Stand: Noch ungeklärt. Es wird keine Gutscheinart automatisch festgelegt."
+        : `Gespeicherter Stand: Konfiguration gespeichert; steuerlicher Ablauf noch nicht aktiviert. Bestätigt am ${formatGermanDateTime({ iso: saved.confirmedAt })}.`;
+      showNotice("Die Gutschein-Einrichtung wurde lokal gespeichert. Bestehende Gutscheine und Steuerberechnungen bleiben unverändert.", false);
+    } catch (error) {
+      showNotice(persistenceErrorMessage(error, "Die Gutschein-Einrichtung konnte nicht gespeichert werden. Deine Eingaben bleiben erhalten."), true);
+    }
   }
 
   function renderLicenseSettings() {
@@ -6923,6 +7021,7 @@
       "qr-not-found",
       "settings-company",
       "settings-user",
+      "settings-vouchers",
       "settings-license",
       "settings-location",
       "settings-operations",
@@ -6960,6 +7059,7 @@
     else if (state.route === "settings") renderSettings();
     else if (state.route === "settings-company") renderCompanySettings();
     else if (state.route === "settings-user") renderUserSettings();
+    else if (state.route === "settings-vouchers") renderVoucherSettings();
     else if (state.route === "settings-license") renderLicenseSettings();
     else if (state.route === "settings-location") renderServiceLocationSettings();
     else if (["settings-operations", "settings-taxes", "settings-payments"].includes(state.route)) renderOperatingSettings();
@@ -8834,6 +8934,13 @@
         state.settingsNoticeIsError = true;
       }
       renderCompanySettings();
+      return;
+    }
+
+    const voucherSettingsForm = event.target.closest("#voucherSettingsForm");
+    if (voucherSettingsForm) {
+      event.preventDefault();
+      await saveVoucherSettingsForm(voucherSettingsForm);
       return;
     }
 

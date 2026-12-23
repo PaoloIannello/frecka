@@ -4986,6 +4986,195 @@
     }
     return [
       ...[320, 390].map(width => ({
+        name: `COMPLIANCE-004C: Gutschein-Einrichtung validiert, speichert und lädt bei ${width} px`,
+        run: async () => {
+          const test = await fixture(`voucher-settings-${width}`, "first", "completed", width);
+          await runWithCleanup(async () => {
+            let frame = test.frame;
+            const doc = () => frame.contentDocument;
+            const open = async () => {
+              frame.contentWindow.location.hash = "#/settings";
+              await waitFor(() => doc().querySelector('[data-route="settings-vouchers"]'));
+              doc().querySelector('[data-route="settings-vouchers"]').click();
+              await waitFor(() => doc().querySelector("#voucherSettingsForm"));
+            };
+            const change = (name, value) => {
+              const input = doc().querySelector(`#voucherSettingsForm [name="${name}"]`);
+              input.value = value;
+              input.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true }));
+              return input;
+            };
+            await open();
+            let form = doc().querySelector("#voucherSettingsForm");
+            const before = await test.client.exportTenantSnapshot();
+            assertEqual(form.elements.treatment.value, "unresolved", "Einrichtung rät Gutscheinart");
+            assert(doc().getElementById("voucherSettingsStage").textContent.includes("noch keinen neuen"), "Vorbereitungsgrenze fehlt");
+            assert(doc().documentElement.scrollWidth <= width, "Ungeklärte Einrichtung läuft horizontal über");
+            change("treatment", "single-purpose");
+            assert(!doc().querySelector("[data-voucher-rate]").hidden, "Einzweck-Steuersatz fehlt");
+            assertEqual(form.elements.taxRate.value, "", "Steuersatz wurde ungefragt vorbelegt");
+            form.requestSubmit();
+            await waitFor(() => doc().getElementById("voucherSettingsNotice").textContent.includes("Geschäftsbereich"));
+            form.querySelector('[name="businessAreaIds"][value="hair"]').checked = true;
+            form.requestSubmit();
+            await waitFor(() => doc().getElementById("voucherSettingsNotice").textContent.includes("Einlösebedingungen"));
+            form.elements.redemptionTerms.value = "  Bestätigtes Angebot im Salon.  ";
+            form.requestSubmit();
+            await waitFor(() => doc().getElementById("voucherSettingsNotice").textContent.includes("Steuersatz auswählen"));
+            change("taxRate", "19");
+            form.requestSubmit();
+            await waitFor(() => doc().getElementById("voucherSettingsNotice").textContent.includes("ausdrücklich bestätigen"));
+            assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Validierungsfehler änderten Daten");
+            form.elements.confirmConfiguration.checked = true;
+            form.requestSubmit();
+            await waitFor(() => doc().getElementById("voucherSettingsNotice").textContent.includes("lokal gespeichert"));
+            const companyId = (await test.client.readSettings()).activeCompanyId;
+            const saved = api.companyVoucherSettings(await test.client.readSettings(), companyId);
+            assertEqual(saved.treatment, "single-purpose", "Einzweckauswahl verloren");
+            assertEqual(saved.taxRate, 19, "Steuersatz verloren");
+            assertEqual(saved.redemptionTerms, "Bestätigtes Angebot im Salon.", "Trim verloren");
+            assertDeepEqual(saved.businessAreaIds, ["hair"], "Bereichsauswahl verloren");
+            assert(saved.confirmedAt && !form.elements.confirmConfiguration.checked, "Bestätigungszeit fehlt oder Häkchen blieb gesetzt");
+            assert(doc().documentElement.scrollWidth <= width, "Einzweck-Einrichtung läuft horizontal über");
+            frame = await test.open("settings");
+            await open();
+            form = doc().querySelector("#voucherSettingsForm");
+            assertEqual(form.elements.treatment.value, "single-purpose", "Reload verlor Einrichtung");
+            assertEqual(form.elements.redemptionTerms.value, saved.redemptionTerms, "Reload verlor Bedingungen");
+            assert(!form.elements.confirmConfiguration.checked, "Reload bestätigt ungefragt");
+            change("treatment", "multi-purpose");
+            assert(doc().querySelector("[data-voucher-rate]").hidden && form.elements.taxRate.disabled, "Mehrzweck verlangt pauschale Steuer");
+            form.querySelector('[name="businessAreaIds"][value="coaching"]').checked = true;
+            form.elements.confirmConfiguration.checked = true;
+            form.requestSubmit();
+            await waitFor(() => doc().getElementById("voucherSettingsNotice").textContent.includes("lokal gespeichert"));
+            assertEqual(api.companyVoucherSettings(await test.client.readSettings(), companyId).taxRate, null, "Mehrzweck speicherte pauschalen Satz");
+            assert(doc().documentElement.scrollWidth <= width, "Mehrzweck-Einrichtung läuft horizontal über");
+            change("treatment", "unresolved");
+            form.requestSubmit();
+            await waitFor(() => doc().getElementById("voucherSettingsStatus").textContent.includes("Noch ungeklärt"));
+            assertEqual(api.companyVoucherSettings(await test.client.readSettings(), companyId).confirmedAt, null, "Zurücksetzen behielt Bestätigung");
+            const after = await test.client.exportTenantSnapshot();
+            assertDeepEqual(after.stores.receipts, before.stores.receipts, "Einrichtung änderte Belege");
+            assertDeepEqual(after.stores.vouchers, before.stores.vouchers, "Einrichtung änderte Altgutscheine");
+            assertDeepEqual(numbering(after.stores.settings), numbering(before.stores.settings), "Einrichtung änderte Nummern");
+            assertDeepEqual(frame.contentWindow.FRECKA_PRESCRIPTION_UI_ERRORS, [], "Gutschein-Einrichtung erzeugte Browserfehler");
+          }, test.clean);
+        }
+      })),
+      ...[320, 390].map(width => ({
+        name: `COMPLIANCE-004C: Schreibfehler erhält Eingaben und bestätigten Laufzeitstand bei ${width} px`,
+        run: async () => {
+          const test = await fixture(`voucher-settings-error-${width}`, "first", "completed", width);
+          let restoreWrite = () => {};
+          await runWithCleanup(async () => {
+            const frame = test.frame;
+            frame.contentWindow.location.hash = "#/settings-vouchers";
+            await waitFor(() => test.doc().querySelector("#voucherSettingsForm"));
+            const form = test.doc().querySelector("#voucherSettingsForm");
+            form.elements.treatment.value = "multi-purpose";
+            form.elements.treatment.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true }));
+            form.querySelector('[name="businessAreaIds"][value="hair"]').checked = true;
+            form.elements.redemptionTerms.value = "Diese Eingabe muss erhalten bleiben.";
+            form.elements.confirmConfiguration.checked = true;
+            const before = await test.client.exportTenantSnapshot();
+            const runtimeBefore = clone(frame.contentWindow.PROTOTYPE_DATA);
+            restoreWrite = failNextSettingsWrite(frame);
+            form.requestSubmit();
+            await waitFor(() => test.doc().getElementById("voucherSettingsNotice").getAttribute("role") === "alert");
+            assertEqual(form.elements.redemptionTerms.value, "Diese Eingabe muss erhalten bleiben.", "Schreibfehler verlor Eingabe");
+            assert(form.elements.confirmConfiguration.checked, "Schreibfehler verlor Bestätigung");
+            assert(!form.querySelector('[type="submit"]').disabled, "Retry bleibt gesperrt");
+            assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Schreibfehler änderte Daten");
+            assertDeepEqual(frame.contentWindow.PROTOTYPE_DATA, runtimeBefore, "Schreibfehler änderte bestätigte Laufzeitdaten");
+            form.requestSubmit();
+            form.requestSubmit();
+            await waitFor(() => test.doc().getElementById("voucherSettingsNotice").textContent.includes("lokal gespeichert"));
+            assertEqual(api.companyVoucherSettings(await test.client.readSettings(), before.stores.settings.activeCompanyId).redemptionTerms, "Diese Eingabe muss erhalten bleiben.", "Retry speicherte nicht");
+            assert(test.doc().documentElement.scrollWidth <= width, "Fehleranzeige läuft horizontal über");
+            assertDeepEqual(frame.contentWindow.FRECKA_PRESCRIPTION_UI_ERRORS, [], "Retry erzeugte Browserfehler");
+          }, async () => { restoreWrite(); await test.clean(); });
+        }
+      })),
+      {
+        name: "COMPLIANCE-004C: Einrichtung bleibt unternehmensbezogen und lehnt fremde Bereiche ab",
+        run: async () => {
+          const configuration = { formatVersion: 1, treatment: "single-purpose", taxRate: 19, businessAreaIds: ["hair"], redemptionTerms: "Primäres Unternehmen", confirmedAt: "2030-01-01T10:00:00.000Z" };
+          const test = await fixture("voucher-settings-company", "extra", "completed", 390, snapshot => {
+            const settings = snapshot.stores.settings;
+            settings.companies[0].voucherSettings = clone(configuration);
+            api.activeCompanyProfile(settings).taxSettings.status = "vat";
+          });
+          await runWithCleanup(async () => {
+            const frame = test.frame;
+            frame.contentWindow.location.hash = "#/settings-vouchers";
+            await waitFor(() => test.doc().querySelector("#voucherSettingsForm"));
+            const form = test.doc().querySelector("#voucherSettingsForm");
+            assertEqual(form.elements.treatment.value, "unresolved", "Neues Unternehmen erbte Einrichtung");
+            assert(!form.querySelector('[name="businessAreaIds"][value="hair"]'), "Fremder Bereich angeboten");
+            const before = await test.client.exportTenantSnapshot();
+            form.elements.treatment.value = "multi-purpose";
+            form.elements.treatment.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true }));
+            form.elements.redemptionTerms.value = "Zweites Unternehmen";
+            form.elements.confirmConfiguration.checked = true;
+            const injected = test.doc().createElement("input");
+            injected.type = "checkbox"; injected.name = "businessAreaIds"; injected.value = "hair"; injected.checked = true;
+            form.append(injected);
+            form.requestSubmit();
+            await waitFor(() => test.doc().getElementById("voucherSettingsNotice").getAttribute("role") === "alert");
+            assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Fremder Bereich wurde gespeichert");
+            injected.remove();
+            form.querySelector('[name="businessAreaIds"]').checked = true;
+            form.requestSubmit();
+            await waitFor(() => test.doc().getElementById("voucherSettingsNotice").textContent.includes("lokal gespeichert"));
+            const after = await test.client.readSettings();
+            assertDeepEqual(after.companies[0], before.stores.settings.companies[0], "Speichern änderte anderes Unternehmen");
+            assertEqual(api.companyVoucherSettings(after, after.activeCompanyId).redemptionTerms, "Zweites Unternehmen", "Aktives Unternehmen wurde nicht gespeichert");
+            frame.contentWindow.location.hash = "#/settings-company";
+            await waitFor(() => test.doc().querySelector(`[data-company-switch="${after.companies[0].id}"]`));
+            test.doc().querySelector(`[data-company-switch="${after.companies[0].id}"]`).click();
+            await waitFor(async () => (await test.client.readSettings()).activeCompanyId === after.companies[0].id);
+            await waitFor(() => test.doc().querySelector("#companySettingsForm"));
+            frame.contentWindow.location.hash = "#/settings-vouchers";
+            await waitFor(() => test.doc().querySelector("#voucherSettingsForm"));
+            const primaryForm = test.doc().querySelector("#voucherSettingsForm");
+            assertEqual(primaryForm.elements.treatment.value, "single-purpose", "Profilwechsel zeigte fremde Gutscheinart");
+            assertEqual(primaryForm.elements.redemptionTerms.value, "Primäres Unternehmen", "Profilwechsel zeigte fremde Bedingungen");
+            assertEqual(primaryForm.dataset.companyId, after.companies[0].id, "Formular blieb an falsches Unternehmen gebunden");
+          }, test.clean);
+        }
+      },
+      ...["undecided", "small-business"].map(status => ({
+        name: `COMPLIANCE-004C: Steuerstatus ${status} erlaubt keine ungeprüfte bestätigte Einrichtung`,
+        run: async () => {
+          const test = await fixture(`voucher-settings-tax-${status}`, "first", "completed", 390, snapshot => {
+            api.activeCompanyProfile(snapshot.stores.settings).taxSettings.status = status;
+          });
+          await runWithCleanup(async () => {
+            const frame = test.frame;
+            frame.contentWindow.location.hash = "#/settings-vouchers";
+            await waitFor(() => test.doc().querySelector("#voucherSettingsForm"));
+            const form = test.doc().querySelector("#voucherSettingsForm");
+            form.elements.treatment.value = "multi-purpose";
+            form.elements.treatment.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true }));
+            form.querySelector('[name="businessAreaIds"][value="hair"]').checked = true;
+            form.elements.redemptionTerms.value = "Noch zu klären";
+            form.elements.confirmConfiguration.checked = true;
+            const before = await test.client.exportTenantSnapshot();
+            form.requestSubmit();
+            await waitFor(() => test.doc().getElementById("voucherSettingsNotice").textContent.includes("Steuerstatus"));
+            assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Nicht freigegebener Steuerstatus speicherte bestätigte Einrichtung");
+            assertEqual(form.elements.redemptionTerms.value, "Noch zu klären", "Validierung verlor Eingabe");
+            form.elements.treatment.value = "unresolved";
+            form.elements.treatment.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true }));
+            form.requestSubmit();
+            await waitFor(() => test.doc().getElementById("voucherSettingsNotice").textContent.includes("lokal gespeichert"));
+            const stored = await test.client.readSettings();
+            assertEqual(api.companyVoucherSettings(stored, stored.activeCompanyId).treatment, "unresolved", "Ungeklärte Einrichtung konnte nicht gespeichert werden");
+          }, test.clean);
+        }
+      })),
+      ...[320, 390].map(width => ({
         name: `COMPLIANCE-003 REWORK: Kopieren verwirft fremde Rechnungsfelder bei ${width} px`,
         run: async () => {
           const test = await fixture(`invoice-copy-${width}`, "first", "completed", width);
