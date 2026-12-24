@@ -376,6 +376,19 @@
       : Array.isArray(receipt.taxBreakdown) ? receipt.taxBreakdown : Array.isArray(receipt.taxGroups) ? receipt.taxGroups : [];
     const kind = receiptKind(receipt);
     const requiredTexts = [];
+    const saleTax = receipt.voucherSaleTaxSnapshot;
+    if (saleTax) {
+      const configuration = options.linkedVoucher?.configurationSnapshot;
+      if (!configuration || configuration.companyId !== receipt.companyId
+        || configuration.configuration?.treatment !== saleTax.treatment) {
+        throw new DocumentError("DOCUMENT_VOUCHER_CONTEXT_REQUIRED", "Der historische Gutschein-Kontext fehlt für den Verkaufsbeleg.");
+      }
+      requiredTexts.push(saleTax.taxableAtSale
+        ? `Einzweckgutschein. Netto: ${formatMoney(saleTax.netCents)}. Umsatzsteuer ${saleTax.taxRate} %: ${formatMoney(saleTax.taxCents)}. Bei Ausgabe versteuert.`
+        : "Mehrzweckgutschein. Die Ausgabe ist nicht umsatzsteuerbar. Die tatsächliche Leistung wird bei Einlösung steuerlich behandelt.");
+      requiredTexts.push(`Einzulösen in: ${configuration.businessAreas.map(area => area.label).join(", ")}.`);
+      requiredTexts.push(`Einlösebedingungen: ${configuration.configuration.redemptionTerms}`);
+    }
     if (receipt.taxSnapshot?.status === "small-business") {
       requiredTexts.push(trimmed(receipt.taxSnapshot.notice) || "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG.");
     }
@@ -392,7 +405,7 @@
     // contain these exact generated lines; do not emit them twice.
     const storedFooter = trimmed(receipt.receiptTextSnapshot?.footerText);
     const footer = requiredTexts.length
-      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join("\n")
+      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join(saleTax ? " " : "\n")
       : storedFooter;
     const customerFields = customerDocumentFields(receipt, number, kind, options);
     const voucherPayment = receipt.voucherPayment && typeof receipt.voucherPayment === "object" ? {

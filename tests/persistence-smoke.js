@@ -312,6 +312,18 @@
     return api.snapshotSettings(runtimeFixture(), setupStatus, tenantId);
   }
 
+  async function configuredVoucherSaleFixture(client, settings) {
+    const next = clone(settings);
+    api.activeCompanyProfile(next).taxSettings.status = "vat";
+    const companyId = next.activeCompanyId;
+    return client.writeSettings(api.setCompanyVoucherSettings(next, companyId, {
+      formatVersion: 1, treatment: "multi-purpose", taxRate: null,
+      businessAreaIds: next.businessAreas.filter(area => area.companyId === companyId).map(area => area.id),
+      redemptionTerms: "Fachlich bestätigtes Testangebot mit unterschiedlichen Steuerbehandlungen.",
+      confirmedAt: "2020-01-01T10:00:00.000Z"
+    }));
+  }
+
   function legacyLicenseFixture(tenantId, overrides = {}) {
     return {
       formatVersion: 1,
@@ -3305,7 +3317,7 @@
           assertEqual(committed.treatmentRecord.companyId, companyId, "Neue Behandlung trägt nicht Profil 1");
           const voucher = voucherDraftFixture("multi-company-new-voucher", { reference: "vch_multi_company_new", code: "FRKA-MULT-0001" });
           const voucherSale = await client.commitVoucherSale(
-            voucherSaleReceiptFixture(voucher), voucher, committed.settingsRecord, committed.receiptsRecord, await client.readVouchers()
+            voucherSaleReceiptFixture(voucher), voucher, await configuredVoucherSaleFixture(client, committed.settingsRecord), committed.receiptsRecord, await client.readVouchers()
           );
           assertEqual(voucherSale.receipt.companyId, companyId, "Gutscheinverkaufsbeleg trägt nicht Profil 1");
           assertEqual(voucherSale.voucher.companyId, companyId, "Neuer Gutschein trägt nicht Profil 1");
@@ -3477,10 +3489,11 @@
           });
           const voucherReceipt = voucherSaleReceiptFixture(voucher);
           Object.assign(voucherReceipt, profileDraft(voucherReceipt.id, fr.settingsRecord, firstId, "2030-02-01T10:02:00.000Z", {
-            receiptKind: "voucher-sale", voucherReference: voucher.reference
+            receiptKind: "voucher-sale", voucherReference: voucher.reference,
+            items: voucherSaleReceiptFixture(voucher).items, total: voucher.issuedValue, originalTotal: voucher.issuedValue, discountTotal: 0
           }));
           const voucherSale = await client.commitVoucherSale(
-            voucherReceipt, voucher, fr.settingsRecord, fr.receiptsRecord,
+            voucherReceipt, voucher, await configuredVoucherSaleFixture(client, fr.settingsRecord), fr.receiptsRecord,
             api.snapshotVouchers({ vouchers: [] }, client.tenantId)
           );
           assertEqual(voucherSale.receipt.number, "FR-2030-000002", "Gutscheinverkauf teilte nicht den normalen Profilkreis");
@@ -4334,10 +4347,11 @@
           });
           const saleReceipt = voucherSaleReceiptFixture(voucher);
           Object.assign(saleReceipt, companyDraft(saleReceipt.id, settings, voucher.createdAt, {
-            receiptKind: "voucher-sale", voucherReference: voucher.reference
+            receiptKind: "voucher-sale", voucherReference: voucher.reference,
+            items: voucherSaleReceiptFixture(voucher).items, total: voucher.issuedValue, originalTotal: voucher.issuedValue, discountTotal: 0
           }));
           const sale = await client.commitVoucherSale(
-            saleReceipt, voucher, settings, await client.readReceipts(), await client.readVouchers()
+            saleReceipt, voucher, await configuredVoucherSaleFixture(client, settings), await client.readReceipts(), await client.readVouchers()
           );
           assertEqual(sale.receipt.companyId, fixture.companyId, "Gutscheinverkaufsbeleg verlor Profil 2");
           assertEqual(sale.voucher.companyId, fixture.companyId, "Gutschein verlor Profil 2");
@@ -4985,6 +4999,44 @@
       return () => { frame.contentWindow.Date = OriginalDate; };
     }
     return [
+      ...[320, 390].flatMap(width => ["unresolved", "single-purpose", "multi-purpose"].map(treatment => ({
+        name: `COMPLIANCE-004D: Verkaufsoberfläche ${treatment} bei ${width} px`,
+        run: async () => {
+          const test = await fixture(`voucher-sale-tax-${width}-${treatment}`, "first", "completed", width, snapshot => {
+            if (treatment !== "unresolved") snapshot.stores.settings = api.setCompanyVoucherSettings(snapshot.stores.settings, snapshot.stores.settings.activeCompanyId, {
+              formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? 19 : null,
+              businessAreaIds: ["hair"], redemptionTerms: "Bestätigtes Testangebot.", confirmedAt: "2020-01-01T10:00:00.000Z"
+            });
+          });
+          await runWithCleanup(async () => {
+            const frame = test.frame;
+            frame.contentWindow.location.hash = "#/voucher-sale";
+            await waitFor(() => test.doc().querySelector("#voucherSaleForm"));
+            const before = await test.client.exportTenantSnapshot();
+            test.doc().querySelector('[data-voucher-sale-amount="100"]').click();
+            await waitFor(() => test.doc().querySelector('#voucherSaleForm'));
+            const form = test.doc().querySelector("#voucherSaleForm");
+            if (treatment === "unresolved") {
+              assert(form.querySelector('[type="submit"]').disabled, "Ungeklärter Verkauf nicht sichtbar gesperrt");
+              assert(test.doc().querySelector('[data-route="settings-vouchers"]'), "Einrichtungszugang fehlt");
+              form.requestSubmit();
+              await waitFor(() => test.doc().querySelector('.voucher-sale-error'));
+              assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Ungeklärter UI-Verkauf schrieb Daten");
+            } else {
+              assert(test.doc().querySelector('#voucherSaleTaxSummary').textContent.includes(treatment === "single-purpose" ? "15,97" : "nicht umsatzsteuerbar"), "Verkaufszusammenfassung ohne richtige Steuer");
+              form.requestSubmit();
+              await waitFor(() => test.doc().querySelector('.voucher-sale-success-page'));
+              const after = await test.client.exportTenantSnapshot();
+              const sold = after.stores.receipts.receipts.find(receipt => !before.stores.receipts.receipts.some(old => old.id === receipt.id));
+              assertEqual(sold.voucherSaleTaxSnapshot.treatment, treatment, "UI-Verkauf speicherte falschen Steuerkontext");
+              assertEqual(sold.taxTotalCents, treatment === "single-purpose" ? 1597 : 0, "UI-Verkaufssteuer falsch");
+              assertEqual(after.stores.vouchers.vouchers.length, before.stores.vouchers.vouchers.length + 1, "UI-Verkauf erzeugte falsche Anzahl Gutscheine");
+            }
+            assert(test.doc().documentElement.scrollWidth <= width, "Gutscheinverkauf läuft horizontal über");
+            assertDeepEqual(frame.contentWindow.FRECKA_PRESCRIPTION_UI_ERRORS, [], "Gutscheinverkauf erzeugte Browserfehler");
+          }, test.clean);
+        }
+      }))),
       ...[320, 390].map(width => ({
         name: `COMPLIANCE-004C: Gutschein-Einrichtung validiert, speichert und lädt bei ${width} px`,
         run: async () => {
@@ -5008,7 +5060,7 @@
             let form = doc().querySelector("#voucherSettingsForm");
             const before = await test.client.exportTenantSnapshot();
             assertEqual(form.elements.treatment.value, "unresolved", "Einrichtung rät Gutscheinart");
-            assert(doc().getElementById("voucherSettingsStage").textContent.includes("noch keinen neuen"), "Vorbereitungsgrenze fehlt");
+            assert(doc().getElementById("voucherSettingsStage").textContent.includes("Zwischenstand"), "Zwischenstand fehlt");
             assert(doc().documentElement.scrollWidth <= width, "Ungeklärte Einrichtung läuft horizontal über");
             change("treatment", "single-purpose");
             assert(!doc().querySelector("[data-voucher-rate]").hidden, "Einzweck-Steuersatz fehlt");
@@ -6285,6 +6337,158 @@
         }
       },
       {
+        name: "COMPLIANCE-004D: Centberechnung trennt Einzwecksteuer und nicht steuerbare Mehrzweckausgabe",
+        run: async () => {
+          const config = { formatVersion: 1, treatment: "single-purpose", taxRate: 19, businessAreaIds: ["hair"], redemptionTerms: "Bestätigtes Angebot", confirmedAt: "2020-01-01T10:00:00.000Z" };
+          for (const rate of [7, 19]) for (const value of [1, 2, 99, 100, 10700, 11900, 31000]) {
+            const result = api.calculateVoucherSaleTax(value, { ...config, taxRate: rate });
+            assertEqual(result.netCents + result.taxCents, value, "Centsumme falsch");
+            assertEqual(result.netCents, Math.round(value / (1 + rate / 100)), "Nettoberechnung falsch");
+          }
+          const multi = api.calculateVoucherSaleTax(11900, { ...config, treatment: "multi-purpose", taxRate: null });
+          assertEqual(multi.netCents, null, "Mehrzweck ist kein Netto-Leistungsumsatz");
+          assertEqual(multi.taxRate, null, "Mehrzweck ist kein 0-Prozent-Umsatz");
+          assertEqual(multi.taxableAtSale, false, "Mehrzweckausgabe wird besteuert");
+        }
+      },
+      ...[{ treatment: "single-purpose", rate: 19, value: 119 }, { treatment: "single-purpose", rate: 7, value: 107 }, { treatment: "multi-purpose", rate: null, value: 119 }].map(({ treatment, rate, value }) => ({
+        name: `COMPLIANCE-004D: Verkauf, Reload, Backup und Dokumente ${treatment}/${rate}`,
+        run: async () => {
+          const client = context.makeClient(`voucher-tax-${treatment}-${rate}`);
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          const companyId = initial.stores.settings.activeCompanyId;
+          initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, companyId, {
+            formatVersion: 1, treatment, taxRate: rate, businessAreaIds: ["hair"], redemptionTerms: "Bestätigtes inländisches Testangebot.", confirmedAt: "2020-01-01T10:00:00.000Z"
+          });
+          await client.restoreTenantSnapshot(initial);
+          const voucher = voucherDraftFixture(`tax-${treatment}-${rate}`, { reference: `vch_tax_${treatment.replaceAll("-", "_")}_${rate}`, code: `FRKA-TAX-${rate ?? "MP"}`, issuedValue: value, currentValue: value });
+          const result = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+          const expected = api.calculateVoucherSaleTax(value * 100, api.companyVoucherSettings(initial.stores.settings, companyId));
+          assertDeepEqual(result.receipt.voucherSaleTaxSnapshot, expected, "Steuersnapshot falsch");
+          assertEqual(result.receipt.netTotalCents, expected.netCents ?? 0, "Persistiertes Netto falsch");
+          assertEqual(result.receipt.taxTotalCents, expected.taxCents, "Persistierte Steuer falsch");
+          assertEqual(result.receipt.taxBreakdown.length, treatment === "single-purpose" ? 1 : 0, "Mehrzweck erzeugt falsche Steuergruppe");
+          const before = await client.exportTenantSnapshot();
+          const tampered = clone(before);
+          tampered.stores.receipts.receipts.find(receipt => receipt.id === result.receipt.id).voucherSaleTaxSnapshot.taxCents += 1;
+          assertThrows(() => client.validateTenantSnapshot(tampered), "VOUCHER_TAX_CONFLICT", "Widersprüchliche Verkaufssteuer im Restore");
+          if (treatment === "single-purpose") {
+            await assertRejects(() => client.commitVoucherRedemption(receiptDraftFixture("tax-redemption-not-ready", { voucherReference: voucher.reference }), {
+              voucherReference: voucher.reference, amountCents: 3900, occurredAt: "2030-01-06T12:00:00.000Z"
+            }, result.settingsRecord, result.receiptsRecord, result.vouchersRecord), "VOUCHER_REDEMPTION_NOT_READY", "Schutz vor doppelter Besteuerung");
+            assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abgewiesene Einlösung veränderte Daten");
+          } else {
+            await assertRejects(() => client.commitVoucherRedemption(receiptDraftFixture("tax-redemption-wrong-area", { voucherReference: voucher.reference, businessAreaId: "coaching" }), {
+              voucherReference: voucher.reference, amountCents: 3900, occurredAt: "2030-01-06T12:00:00.000Z"
+            }, result.settingsRecord, result.receiptsRecord, result.vouchersRecord), "VOUCHER_AREA_NOT_ALLOWED", "Fremder Gültigkeitsbereich");
+            assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abgewiesener Bereich änderte Daten");
+          }
+          await assertRejects(() => client.commitReceiptCorrection(result.receipt.id, { id: "blocked-voucher-correction", type: "cancellation", total: -value }, result.receiptsRecord), "VOUCHER_CORRECTION_NOT_READY", "Gewöhnliche Korrektur neuer Gutscheinverkäufe");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abgewiesene Korrektur änderte Daten");
+          const model = documentApi.createReceiptDocumentModel(result.receipt, { ...documentOptions(), linkedVoucher: result.voucher });
+          assert(model.texts.footer.includes(treatment === "single-purpose" ? "Einzweckgutschein" : "nicht umsatzsteuerbar"), "Verkaufsbeleg verliert Steuerhinweis");
+          assert(model.texts.footer.includes("Bestätigtes inländisches Testangebot"), "Einlösebedingungen fehlen");
+          const pdfText = visiblePdfText(await globalThis.PDFLib.PDFDocument.load(await documentApi.createPdfBytes(model)));
+          assert(pdfText.includes(treatment === "single-purpose" ? `Umsatzsteuer ${rate}` : "nicht umsatzsteuerbar"), "PDF verliert Steuerangaben");
+          assert(!pdfText.includes("0 %"), "Mehrzweck wurde als Nullsatz ausgegeben");
+          const publicBundle = await publicDocumentApi.createPublicBundle(model, { qrService: qrApi, baseUrl: "https://app.example.invalid/frecka/" });
+          const external = (await publicDocumentApi.decodePublicLink(publicBundle.link, { qrService: qrApi })).model;
+          assertEqual(external.totals.taxCents, expected.taxCents, "Public-Beleg ändert Steuer");
+          assertEqual(external.issuer.taxNumber, "", "Steuerkennung im öffentlichen Payload");
+          const encrypted = await backupApi.encryptTenantSnapshot(before, "Sicheres Testkennwort 2030");
+          const decoded = await backupApi.decryptTenantSnapshot(encrypted, "Sicheres Testkennwort 2030");
+          await client.restoreTenantSnapshot(decoded);
+          client.closeDatabase();
+          assertDeepEqual((await client.readReceipts()).receipts.find(entry => entry.id === result.receipt.id), result.receipt, "Restore oder Reload änderte Verkaufsbeleg");
+          assertEqual((await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, result.settingsRecord, result.receiptsRecord, result.vouchersRecord)).created, false, "Verkauf doppelt verbucht");
+        }
+      })),
+      {
+        name: "COMPLIANCE-004D: Ungeklärte, fremde, rabattierte und nicht unterstützte Verkäufe bleiben atomar gesperrt",
+        run: async () => {
+          for (const invalid of ["unresolved", "small-business", "undecided", "foreign-country", "wrong-area", "discount", "mixed", "full-invoice", "initial-balance", "history", "open-payment"]) {
+            const client = context.makeClient(`voucher-tax-invalid-${invalid}`);
+            const initial = completeTenantSnapshotFixture(client.tenantId);
+            const companyId = initial.stores.settings.activeCompanyId;
+            if (invalid !== "unresolved") initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, companyId, {
+              formatVersion: 1, treatment: "single-purpose", taxRate: 19, businessAreaIds: [invalid === "wrong-area" ? "coaching" : "hair"], redemptionTerms: "Bestätigte Bedingungen", confirmedAt: "2020-01-01T10:00:00.000Z"
+            });
+            if (["small-business", "undecided"].includes(invalid)) api.activeCompanyProfile(initial.stores.settings).taxSettings.status = invalid;
+            if (invalid === "foreign-country") api.activeCompanyProfile(initial.stores.settings).company.country = "Österreich";
+            await client.restoreTenantSnapshot(initial);
+            const before = await client.exportTenantSnapshot();
+            const voucher = voucherDraftFixture(`invalid-${invalid}`, { issuedValue: invalid === "full-invoice" ? 310 : 100, currentValue: invalid === "full-invoice" ? 310 : 100 });
+            const receipt = voucherSaleReceiptFixture(voucher);
+            if (invalid === "discount") receipt.total = 90;
+            if (invalid === "mixed") receipt.items.push({ type: "service", title: "Gemischt", total: 0 });
+            if (invalid === "initial-balance") voucher.currentValue = 80;
+            if (invalid === "history") voucher.history[0].amount = 80;
+            if (invalid === "open-payment") receipt.paymentStatus = "open";
+            if (invalid === "full-invoice") { receipt.customerSnapshot = null; receipt.customer = null; }
+            const expected = invalid === "unresolved" ? "VOUCHER_SETUP_REQUIRED" : ["small-business", "undecided", "foreign-country"].includes(invalid) ? "VOUCHER_TAX_STATUS_UNSUPPORTED"
+              : invalid === "wrong-area" ? "VOUCHER_AREA_NOT_ALLOWED" : invalid === "full-invoice" ? "INVOICE_DETAILS_REQUIRED" : "VOUCHER_SALE_VALUE_INVALID";
+            await assertRejects(() => client.commitVoucherSale(receipt, voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers), expected, invalid);
+            assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abgewiesener Verkauf änderte Daten oder Nummern");
+          }
+        }
+      },
+      {
+        name: "COMPLIANCE-004D: Vollständiger Einzweck-Verkaufsbeleg über 250 Euro ist reload-stabil",
+        run: async () => {
+          const client = context.makeClient("voucher-full-invoice");
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+            formatVersion: 1, treatment: "single-purpose", taxRate: 19, businessAreaIds: ["hair"], redemptionTerms: "Bestätigtes inländisches Angebot", confirmedAt: "2020-01-01T10:00:00.000Z"
+          });
+          await client.restoreTenantSnapshot(initial);
+          const voucher = voucherDraftFixture("invoice-310", { issuedValue: 310, currentValue: 310 });
+          const result = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+          assertEqual(result.receipt.invoiceSnapshot.kind, "invoice", "Über 250 Euro fehlt vollständige Rechnungsform");
+          assertEqual(result.receipt.netTotalCents, 26050, "310-Euro-Netto falsch");
+          assertEqual(result.receipt.taxTotalCents, 4950, "310-Euro-Steuer falsch");
+          const model = documentApi.createReceiptDocumentModel(result.receipt, { ...documentOptions(), linkedVoucher: result.voucher });
+          const text = visiblePdfText(await globalThis.PDFLib.PDFDocument.load(await documentApi.createPdfBytes(model)));
+          assert(text.includes("TEST-100") && text.includes("Anna Muster"), "Ausstellerkennung oder Empfänger fehlen");
+          assert(text.includes("49,50"), "Steuerbetrag fehlt im PDF");
+          client.closeDatabase();
+          assertDeepEqual((await client.readReceipts()).receipts.find(receipt => receipt.id === result.receipt.id).voucherSaleTaxSnapshot, result.receipt.voucherSaleTaxSnapshot, "Reload änderte Steuerkontext");
+        }
+      },
+      ...["single-purpose", "multi-purpose"].map(treatment => ({
+        name: `COMPLIANCE-004D: Schreibabbruch rollt steuerlichen Verkauf vollständig zurück (${treatment})`,
+        run: async () => {
+          const client = context.makeClient(`voucher-tax-rollback-${treatment}`);
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+            formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? 19 : null, businessAreaIds: ["hair"],
+            redemptionTerms: "Bestätigtes Testangebot", confirmedAt: "2020-01-01T10:00:00.000Z"
+          });
+          await client.restoreTenantSnapshot(initial);
+          const before = await client.exportTenantSnapshot();
+          const voucher = voucherDraftFixture(`rollback-${treatment}`);
+          const receipt = voucherSaleReceiptFixture(voucher);
+          const originalPut = IDBObjectStore.prototype.put;
+          let aborted = false;
+          try {
+            IDBObjectStore.prototype.put = function (...args) {
+              const request = originalPut.apply(this, args);
+              if (!aborted && this.name === "vouchers") {
+                aborted = true;
+                const transaction = this.transaction;
+                queueMicrotask(() => transaction.abort());
+              }
+              return request;
+            };
+            await assertRejects(() => client.commitVoucherSale(receipt, voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers), "VOUCHER_COMMIT_FAILED", "Abbruch nach angestoßenem Schreiben");
+          } finally { IDBObjectStore.prototype.put = originalPut; }
+          assert(aborted, "Test erreichte den tatsächlichen Gutschein-Schreibpfad nicht");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abbruch hinterließ Nummer, Steuerbeleg oder Gutschein");
+          const retry = await client.commitVoucherSale(receipt, voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+          assertEqual(retry.receipt.number, "2030-000077", "Schreibabbruch verbrauchte Nummer");
+          assertEqual(retry.created, true, "Retry scheiterte");
+        }
+      })),
+      {
         name: "COMPLIANCE-004B: Ungeklärte Konfiguration ist flüchtiger Standard, keine Altbestandsänderung",
         run: async () => {
           const settings = recordFixture("voucher-configuration-legacy", "completed");
@@ -6343,7 +6547,7 @@
         }
       },
       {
-        name: "COMPLIANCE-004B: Verkauf friert Konfiguration ein, ohne Steuerablauf zu aktivieren",
+        name: "COMPLIANCE-004B/004D: Verkauf friert Konfiguration und ausgeführte Verkaufssteuer ein",
         run: async () => {
           const client = context.makeClient("voucher-configuration-sale");
           const initial = completeTenantSnapshotFixture(client.tenantId);
@@ -6359,8 +6563,8 @@
           assertEqual(frozen.companyId, companyId, "Snapshot verlor Unternehmen");
           assertEqual(frozen.businessAreas[0].label, "Friseur", "Historische Bereichsbezeichnung fehlt");
           assertEqual(api.voucherConfigurationStatus(result.voucher), "configuration-recorded", "Konfiguration nicht erkennbar");
-          assertEqual(result.receipt.taxTotalCents, 0, "Vorbereitungsblock änderte Steuerberechnung");
-          assert(!result.receipt.taxSnapshot, "Vorbereitung behauptet ausgeführten Steuerablauf");
+          assertEqual(result.receipt.taxTotalCents, 1597, "Einzweckverkauf berechnet falsche Steuer");
+          assertEqual(result.receipt.voucherSaleTaxSnapshot.treatment, "single-purpose", "Steuerlicher Verkaufskontext fehlt");
           const changed = api.setCompanyVoucherSettings(result.settingsRecord, companyId, { ...configuration, treatment: "multi-purpose", taxRate: null, businessAreaIds: ["coaching"] });
           changed.businessAreas.find(area => area.id === "hair").label = "Neuer Name";
           await client.writeSettings(changed);
@@ -6383,10 +6587,12 @@
           const client = context.makeClient("voucher-configuration-invalid");
           const initial = completeTenantSnapshotFixture(client.tenantId);
           await client.restoreTenantSnapshot(initial);
-          const before = await client.exportTenantSnapshot();
           const voucher = voucherDraftFixture("invalid-configuration-sale", { configurationSnapshot: { formatVersion: 2 } });
-          await assertRejects(() => client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers), "VOUCHER_SETTINGS_INVALID", "Ungültiger Snapshot");
-          assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Fehler änderte Daten oder Nummern");
+          // Configure before taking the failure baseline; only the supplied snapshot is invalid.
+          await configuredVoucherSaleFixture(client, initial.stores.settings);
+          const configuredBefore = await client.exportTenantSnapshot();
+          await assertRejects(() => client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, configuredBefore.stores.settings, initial.stores.receipts, initial.stores.vouchers), "VOUCHER_SETTINGS_INVALID", "Ungültiger Snapshot");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, configuredBefore.stores, "Fehler änderte Daten oder Nummern");
         }
       },
       ...["voucher-sale", "receipt"].flatMap(mode => ["updated", "unresolved", "missing"].map(storedState => ({
@@ -6411,6 +6617,11 @@
           const commit = () => mode === "voucher-sale"
             ? client.commitVoucherSale(draft, voucher, staleSettings, initial.stores.receipts, initial.stores.vouchers)
             : client.commitReceipt(draft, staleSettings, initial.stores.receipts);
+          if (mode === "voucher-sale" && storedState !== "updated") {
+            await assertRejects(commit, "VOUCHER_SETUP_REQUIRED", "Verkauf mit gespeicherter ungeklärter Einrichtung");
+            assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abgewiesener Verkauf änderte Daten oder Nummern");
+            return;
+          }
           const result = await commit();
           assertEqual(result.created, true, "Abschluss schlug unerwartet fehl");
           assertDeepEqual(api.activeCompanyProfile(result.settingsRecord).voucherSettings, expected.voucherSettings, "Rückgabe enthält veraltete Konfiguration");
@@ -8505,7 +8716,7 @@
           const voucherSale = await voucherClient.commitVoucherSale(
             voucherReceipt,
             voucher,
-            voucherSettings,
+            await configuredVoucherSaleFixture(voucherClient, voucherSettings),
             api.snapshotReceipts(voucherRuntime, voucherClient.tenantId),
             voucherRecord
           );
@@ -9441,7 +9652,7 @@
           const committed = await persistence.commitVoucherSale(
             receipt,
             voucher,
-            snapshot.stores.settings,
+            await configuredVoucherSaleFixture(persistence, snapshot.stores.settings),
             snapshot.stores.receipts,
             snapshot.stores.vouchers
           );
@@ -9478,6 +9689,7 @@
           });
           const receipt = voucherSaleReceiptFixture(voucher);
           receipt.voucherReference = "vch_wrong_counter_reference";
+          snapshot.stores.settings = await configuredVoucherSaleFixture(persistence, snapshot.stores.settings);
           await assertRejects(
             () => persistence.commitVoucherSale(receipt, voucher, snapshot.stores.settings, snapshot.stores.receipts, snapshot.stores.vouchers),
             "VOUCHER_RECEIPT_INVARIANT_INVALID",
@@ -9528,7 +9740,7 @@
           await persistence.writeVouchers(vouchers);
           const voucher = voucherDraftFixture("voucher-sale-new", { reference: "vch_sale_new", code: "FRKA-SALE-0001" });
           const receipt = voucherSaleReceiptFixture(voucher);
-          const committed = await persistence.commitVoucherSale(receipt, voucher, settings, receipts, vouchers);
+          const committed = await persistence.commitVoucherSale(receipt, voucher, await configuredVoucherSaleFixture(persistence, settings), receipts, vouchers);
           assertEqual(committed.receipt.number, "2030-000077", "Verkaufsbeleg erhielt die falsche Nummer");
           assertEqual(committed.voucher.saleReceipt.number, committed.receipt.number, "Verkaufsbeleg ist nicht am Gutschein verknüpft");
           assertEqual(committed.voucher.history[0].receiptNumber, committed.receipt.number, "Historie ist nicht mit dem Verkaufsbeleg verknüpft");
@@ -10025,7 +10237,7 @@
           const receipts = receiptsRecordFixture(persistence.tenantId);
           const vouchers = vouchersRecordFixture(persistence.tenantId);
           const voucher = voucherDraftFixture("voucher-snapshot-fixed", { reference: "vch_snapshot_fixed", code: "FRKA-SNAP-0001" });
-          await persistence.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, settings, receipts, vouchers);
+          await persistence.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, await configuredVoucherSaleFixture(persistence, settings), receipts, vouchers);
           const changedSettings = clone(settings);
           changedSettings.company.name = "Nachträglich geändertes Unternehmen";
           changedSettings.serviceLocations[0].name = "Nachträglich geänderter Ort";

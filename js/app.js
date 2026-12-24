@@ -1789,6 +1789,15 @@
 
   function chooseCheckoutVoucher(voucher) {
     if (!voucher) return false;
+    const sale = data.receipts.find(receipt => receipt.id === voucher.saleReceipt?.id);
+    if (sale?.voucherSaleTaxSnapshot && !voucher.configurationSnapshot.configuration.businessAreaIds.includes(state.activeBusinessArea)) {
+      state.checkoutVoucherError = "Dieser Gutschein ist in diesem Geschäftsbereich nicht gültig.";
+      return false;
+    }
+    if (sale?.voucherSaleTaxSnapshot?.taxableAtSale === true) {
+      state.checkoutVoucherError = "Die Einlösung neuer Einzweckgutscheine ist bis zur Fertigstellung des steuerlichen Einlöseablaufs noch nicht freigegeben.";
+      return false;
+    }
     if (voucher.status === "cancelled") {
       state.checkoutVoucherError = "Dieser Gutschein wurde storniert.";
       return false;
@@ -3831,7 +3840,6 @@
       presentationSnapshot: cloneContextSnapshot(presentationSnapshot),
       items: [{ title: "Gutschein", type: "voucher-sale", quantity: 1, unitPrice: issuedValue, total: issuedValue }],
       total: issuedValue,
-      taxTreatment: "undetermined-prototype",
       activity: [
         { label: "Gutscheinverkauf abgeschlossen", date: `${soldAt} • ${soldTime}` },
         { label: `Gutschein ${voucher.code} verknüpft`, date: `${soldAt} • ${soldTime}` }
@@ -3871,6 +3879,19 @@
     const validAmount = amount !== null && amount > 0 && amount <= VOUCHER_SALE_MAX_AMOUNT && Math.abs(amount * 100 - Math.round(amount * 100)) <= 0.0001;
     const amountOutput = document.getElementById("voucherSaleSummaryAmount");
     if (amountOutput) amountOutput.textContent = validAmount ? formatCurrency(amount) : "Noch nicht festgelegt";
+    const taxOutput = document.getElementById("voucherSaleTaxSummary");
+    if (taxOutput) {
+      try {
+        const tax = persistence.calculateVoucherSaleTax(Math.round(amount * 100), persistence.companyVoucherSettings(currentSettingsRecord, activeCompanyId()));
+        taxOutput.textContent = validAmount ? (tax.taxableAtSale
+          ? `Enthaltene Umsatzsteuer ${tax.taxRate} %: ${formatCurrency(tax.taxCents / 100)} · Netto: ${formatCurrency(tax.netCents / 100)}`
+          : "Ausgabe nicht umsatzsteuerbar. Kein 0-%-Leistungsumsatz.") : "";
+      } catch { taxOutput.textContent = ""; }
+    }
+    const customerHint = document.querySelector("#voucherCustomerTitle span");
+    if (customerHint) customerHint.textContent = validAmount && amount > 250
+      && persistence.companyVoucherSettings(currentSettingsRecord, activeCompanyId()).treatment === "single-purpose"
+      ? "Name und Anschrift erforderlich" : "optional";
   }
 
   function renderVoucherSale() {
@@ -3880,13 +3901,17 @@
     const paymentChoices = activeNormalPaymentChoices();
     const saleArea = businessAreaContextSnapshot(state.activeBusinessArea);
     const saleLocation = serviceLocationForBusinessArea(state.activeBusinessArea);
+    const configuration = persistence.companyVoucherSettings(currentSettingsRecord, activeCompanyId());
+    const setupReady = configuration.treatment !== "unresolved" && data.taxSettings.status === "vat"
+      && configuration.businessAreaIds.includes(state.activeBusinessArea);
     mainContent.innerHTML = `<section class="flow-page voucher-sale-page page-enter">
       <div class="flow-head compact-flow-head">
         <button class="button button-back" type="button" data-action="voucher-sale-cancel"><span aria-hidden="true">←</span> Abbrechen</button>
         <p class="eyebrow">Gutscheinverkauf</p>
         <h1 class="flow-title">Gutschein verkaufen</h1>
-        <p class="page-copy">Wert und Zahlungsart wählen. Kunde und Gutscheinname sind optional.</p>
+        <p class="page-copy">Wert und Zahlungsart wählen. Bei Einzweckgutscheinen über 250 € ist ein Kunde mit vollständiger Anschrift erforderlich.</p>
       </div>
+      ${setupReady ? `<p class="settings-neutral-note">${configuration.treatment === "single-purpose" ? `Einzweckgutschein · Umsatzsteuer beim Verkauf: ${escapeHtml(configuration.taxRate)} %. Einlösung neuer Einzweckgutscheine folgt im nächsten Entwicklungsblock.` : "Mehrzweckgutschein · Ausgabe nicht umsatzsteuerbar; steuerliche Behandlung der Leistung bei Einlösung."}</p>` : '<div class="settings-save-notice is-error" role="alert">Für diesen Geschäftsbereich ist der Gutscheinverkauf noch nicht fachlich eingerichtet. Bitte unter Einstellungen → Gutscheine klären und speichern.</div><button class="button button-secondary" type="button" data-route="settings-vouchers">Gutschein-Einrichtung öffnen</button>'}
 
       ${completedVoucher ? `<div class="voucher-notice" role="status">Dieser Verkauf wurde bereits abgeschlossen. Eine erneute Bestätigung erzeugt weder Gutschein noch Beleg.</div>` : ""}
 
@@ -3920,6 +3945,7 @@
         <section class="voucher-sale-summary" aria-labelledby="voucherSummaryTitle">
           <h2 id="voucherSummaryTitle">Zusammenfassung</h2>
           <div><span>Gutscheinwert</span><strong id="voucherSaleSummaryAmount">${amount !== null && !validateVoucherSaleAmount() ? formatCurrency(amount) : "Noch nicht festgelegt"}</strong></div>
+          <p id="voucherSaleTaxSummary"></p>
           <div><span>Zahlungsart</span><strong>${escapeHtml(voucherSalePaymentLabel())}</strong></div>
           <div><span>Kunde</span><strong>${saleCustomer ? escapeHtml(customerName(saleCustomer)) : "Ohne Kundenzuordnung"}</strong></div>
           <div><span>Geschäftsbereich</span><strong>${escapeHtml(saleArea.label)}</strong></div>
@@ -3930,7 +3956,7 @@
 
         ${state.voucherSaleError ? `<div class="voucher-sale-error" role="alert">${escapeHtml(state.voucherSaleError)}</div>` : ""}
 
-        <button class="button button-primary voucher-sale-submit" type="submit" ${state.voucherSaleSubmitting || completedVoucher ? "disabled" : ""}>${state.voucherSaleSubmitting ? "Gutschein wird erstellt …" : completedVoucher ? "Gutschein bereits erstellt" : "Gutschein jetzt verkaufen"}</button>
+        <button class="button button-primary voucher-sale-submit" type="submit" ${state.voucherSaleSubmitting || completedVoucher || !setupReady ? "disabled" : ""}>${state.voucherSaleSubmitting ? "Gutschein wird erstellt …" : completedVoucher ? "Gutschein bereits erstellt" : "Gutschein jetzt verkaufen"}</button>
         ${completedVoucher ? `<button class="button button-secondary voucher-sale-completed-link" type="button" data-route="voucher-sale-success">Zum verkauften Gutschein</button>` : ""}
         <p class="prototype-note">Gutschein, Historie, Verkaufsbeleg und Nummernstand werden gemeinsam lokal gespeichert.</p>
       </form>
@@ -3945,6 +3971,7 @@
     document.getElementById("voucherDisplayName")?.addEventListener("input", event => {
       state.voucherSaleDisplayName = event.target.value;
     });
+    updateVoucherSaleSummary();
   }
 
   function renderVoucherSaleSuccess() {
@@ -5233,7 +5260,7 @@
         <p class="eyebrow">Einstellungen</p><h1 class="flow-title">Gutscheine</h1>
         <p class="page-copy">Nur für ${escapeHtml(companyDisplayName(data.company))}. Keine Gültigkeit in anderen Unternehmensprofilen.</p>
       </div>
-      <p class="settings-save-notice" id="voucherSettingsStage">Vorbereitung: Diese Einstellungen werden gespeichert, aktivieren aber noch keinen neuen steuerlichen Gutscheinablauf. Verkauf, Einlösung und deren Steuerberechnung sind noch nicht umgestellt. Keine steuerliche Betriebsfreigabe.</p>
+      <p class="settings-save-notice" id="voucherSettingsStage">Zwischenstand: Neue Gutscheinverkäufe verwenden diese Einrichtung. Die Einlösung neuer Einzweckgutscheine ist noch gesperrt; Einlöseablauf und Exporttrennung werden gesondert fertiggestellt. Noch keine vollständige steuerliche Betriebsfreigabe.</p>
       <div id="voucherSettingsNotice" class="settings-save-notice" role="status" tabindex="-1" hidden></div>
       <form id="voucherSettingsForm" class="settings-form" data-company-id="${escapeHtml(companyId)}" novalidate>
         <section class="settings-form-card settings-single-column">
@@ -5254,7 +5281,7 @@
           <label class="setting-field full" data-voucher-rate ${single ? "" : "hidden"}><span>Fachlich bestätigter Steuersatz</span><select name="taxRate" ${single ? "" : "disabled"}><option value="">Bitte auswählen</option>${rates.map(rate => `<option value="${rate}" ${configuration.taxRate === rate ? "selected" : ""}>${escapeHtml(rate)} %</option>`).join("")}</select><small>Keine automatische Übernahme des Unternehmens-Standardsteuersatzes. Dieser vorbereitete Einzweckumfang unterstützt nur einen positiven Steuersatz.</small></label>
           <label class="setting-field full"><span>Einlösebedingungen</span><textarea name="redemptionTerms" rows="4" maxlength="2000" placeholder="Welche Leistungen oder Produkte sind einlösbar?">${escapeHtml(configuration.redemptionTerms)}</textarea><small>Für eine fachlich bestätigte Einrichtung erforderlich. Nicht automatisch aus dem Katalog abgeleitet.</small></label>
           <label class="company-location-toggle" data-voucher-confirmation ${resolved ? "" : "hidden"}><input type="checkbox" name="confirmConfiguration" ${resolved ? "" : "disabled"}><span>Ich habe die Gutscheinart, die Einlösebedingungen und gegebenenfalls den Steuersatz für dieses Unternehmen fachlich geklärt.</span></label>
-          <p class="settings-neutral-note" id="voucherSettingsStatus">Gespeicherter Stand: ${resolved ? "Bestätigte Konfiguration; steuerlicher Ablauf noch nicht aktiviert." : "Noch ungeklärt. Es wird keine Gutscheinart automatisch festgelegt."}${configuration.confirmedAt ? ` Bestätigt am ${escapeHtml(formatGermanDateTime({ iso: configuration.confirmedAt }))}.` : ""}</p>
+          <p class="settings-neutral-note" id="voucherSettingsStatus">Gespeicherter Stand: ${resolved ? "Bestätigte Konfiguration für neue Verkäufe." : "Noch ungeklärt. Neue Verkäufe sind gesperrt."}${configuration.confirmedAt ? ` Bestätigt am ${escapeHtml(formatGermanDateTime({ iso: configuration.confirmedAt }))}.` : ""}</p>
         </section>
         <button class="button button-primary settings-save" type="submit">Einrichtung speichern</button>
       </form>
@@ -5306,9 +5333,9 @@
       form.elements.redemptionTerms.value = saved.redemptionTerms;
       form.elements.confirmConfiguration.checked = false;
       document.getElementById("voucherSettingsStatus").textContent = saved.treatment === "unresolved"
-        ? "Gespeicherter Stand: Noch ungeklärt. Es wird keine Gutscheinart automatisch festgelegt."
-        : `Gespeicherter Stand: Konfiguration gespeichert; steuerlicher Ablauf noch nicht aktiviert. Bestätigt am ${formatGermanDateTime({ iso: saved.confirmedAt })}.`;
-      showNotice("Die Gutschein-Einrichtung wurde lokal gespeichert. Bestehende Gutscheine und Steuerberechnungen bleiben unverändert.", false);
+        ? "Gespeicherter Stand: Noch ungeklärt. Neue Verkäufe sind gesperrt."
+        : `Gespeicherter Stand: Konfiguration für neue Verkäufe gespeichert. Bestätigt am ${formatGermanDateTime({ iso: saved.confirmedAt })}.`;
+      showNotice("Die Gutschein-Einrichtung wurde lokal gespeichert. Sie gilt für neue Verkäufe. Bestehende Gutscheine bleiben unverändert.", false);
     } catch (error) {
       showNotice(persistenceErrorMessage(error, "Die Gutschein-Einrichtung konnte nicht gespeichert werden. Deine Eingaben bleiben erhalten."), true);
     }
@@ -9166,7 +9193,9 @@
       try {
         sale = await commitPrototypeVoucherSale(amount);
       } catch (error) {
-        logPersistenceError("Gutschein-Verkaufsbeleg speichern fehlgeschlagen", error);
+        if (!["VOUCHER_SETUP_REQUIRED", "VOUCHER_TAX_STATUS_UNSUPPORTED", "VOUCHER_AREA_NOT_ALLOWED", "VOUCHER_SALE_VALUE_INVALID", "INVOICE_DETAILS_REQUIRED", "VOUCHER_SETTINGS_INVALID"].includes(error.code)) {
+          logPersistenceError("Gutschein-Verkaufsbeleg speichern fehlgeschlagen", error);
+        }
         state.voucherSaleSubmitting = false;
         state.voucherSaleError = `Lokales Speichern fehlgeschlagen: ${persistenceErrorMessage(error, "Der Verkaufsbeleg konnte nicht sicher abgeschlossen werden.")} Es wurde kein Gutscheinverkauf bestätigt.`;
         renderVoucherSale();
