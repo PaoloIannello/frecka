@@ -376,6 +376,12 @@
       : Array.isArray(receipt.taxBreakdown) ? receipt.taxBreakdown : Array.isArray(receipt.taxGroups) ? receipt.taxGroups : [];
     const kind = receiptKind(receipt);
     const requiredTexts = [];
+    const redemptionTax = receipt.voucherRedemptionTaxSnapshot;
+    if (redemptionTax) {
+      requiredTexts.push(redemptionTax.treatment === "single-purpose"
+        ? `Einlösung Einzweckgutschein: ${formatMoney(redemptionTax.alreadyTaxedGrossCents)} bereits beim Verkauf versteuert; kein erneuter Umsatzsteuerausweis dafür. Nur Zuzahlung ${formatMoney(redemptionTax.remainderCents)}: Netto ${formatMoney(redemptionTax.netCents)}, Umsatzsteuer ${formatMoney(redemptionTax.taxCents)}. Gesamtbetrag umfasst auch den bereits versteuerten Gutscheinanteil.`
+        : "Einlösung Mehrzweckgutschein: Umsatzsteuer auf die tatsächlichen Leistungen einschließlich des mit Gutschein bezahlten Anteils. Die Ausgabe des Gutscheins wurde nicht besteuert.");
+    }
     const saleTax = receipt.voucherSaleTaxSnapshot;
     if (saleTax) {
       const configuration = options.linkedVoucher?.configurationSnapshot;
@@ -405,7 +411,7 @@
     // contain these exact generated lines; do not emit them twice.
     const storedFooter = trimmed(receipt.receiptTextSnapshot?.footerText);
     const footer = requiredTexts.length
-      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join(saleTax ? " " : "\n")
+      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join(saleTax || redemptionTax ? " " : "\n")
       : storedFooter;
     const customerFields = customerDocumentFields(receipt, number, kind, options);
     const voucherPayment = receipt.voucherPayment && typeof receipt.voucherPayment === "object" ? {

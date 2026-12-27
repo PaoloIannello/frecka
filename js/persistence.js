@@ -2251,7 +2251,8 @@
       taxCents: centsFrom(group?.taxCents, group?.tax),
       grossCents: centsFrom(group?.grossCents, group?.gross)
     }));
-    if (!taxBreakdown.length && positions.length && receipt.voucherSaleTaxSnapshot?.taxableAtSale !== false) {
+    if (!taxBreakdown.length && positions.length && receipt.voucherSaleTaxSnapshot?.taxableAtSale !== false
+      && receipt.voucherRedemptionTaxSnapshot?.treatment !== "single-purpose") {
       const groups = new Map();
       positions.forEach(position => {
         const key = String(position.taxRate);
@@ -2363,6 +2364,7 @@
     }
     receiptForbiddenKeys.forEach(key => { delete normalized[key]; });
     if (normalized.voucherSaleTaxSnapshot !== undefined) validateVoucherSaleTaxReceipt(normalized);
+    if (normalized.voucherRedemptionTaxSnapshot !== undefined) validateVoucherRedemptionTaxReceipt(normalized);
     return cloneSafe(normalized);
   }
 
@@ -2531,8 +2533,63 @@
     }));
   }
 
-  // Preparation only: these settings do not activate a tax calculation or infer
-  // eligibility from catalog rates. Missing historical settings remain missing.
+  // Tax event projections never infer the legal voucher classification.
+  function calculateVoucherRedemptionTax(positions, saleTax, amountCents, saleReceiptId) {
+    const fail = () => { throw new PersistenceError("VOUCHER_REDEMPTION_TAX_CONFLICT", "Gutschein und Leistungspositionen passen steuerlich nicht zusammen. Bitte Steuersatz und Einlösebedingungen prüfen."); };
+    if (!Array.isArray(positions) || !positions.length || !["single-purpose", "multi-purpose"].includes(saleTax?.treatment)
+      || !nullableStringId(saleReceiptId) || !Number.isSafeInteger(amountCents) || amountCents <= 0) fail();
+    const total = positions.reduce((sum, p) => sum + p.totalCents, 0);
+    if (!Number.isSafeInteger(total) || total < amountCents
+      || positions.some(p => !Number.isSafeInteger(p.totalCents) || p.totalCents < 0)) fail();
+    const single = saleTax.treatment === "single-purpose";
+    if (single && (!Number.isFinite(saleTax.taxRate) || saleTax.taxRate <= 0
+      || positions.some(p => p.taxRate !== saleTax.taxRate))) fail();
+    let cumulativeGross = 0;
+    let previousCovered = 0;
+    const groups = new Map();
+    const projected = positions.map(position => {
+      cumulativeGross += position.totalCents;
+      // Cumulative proportional allocation keeps every cent, including tiny positions.
+      const coveredThrough = single ? Math.round(amountCents * (cumulativeGross / total)) : 0;
+      const covered = coveredThrough - previousCovered;
+      previousCovered = coveredThrough;
+      const taxableGross = position.totalCents - covered;
+      const tax = calculateReceiptTax(taxableGross, position.taxRate, "vat");
+      if (taxableGross > 0) {
+        const group = groups.get(tax.taxRate) || { rate: tax.taxRate, netCents: 0, taxCents: 0, grossCents: 0 };
+        group.netCents += tax.netCents; group.taxCents += tax.taxCents; group.grossCents += taxableGross;
+        groups.set(tax.taxRate, group);
+      }
+      return { ...position, netCents: tax.netCents, taxCents: tax.taxCents,
+        netTotal: tax.netCents / 100, taxAmount: tax.taxCents / 100 };
+    });
+    const netCents = projected.reduce((sum, p) => sum + p.netCents, 0);
+    const taxCents = projected.reduce((sum, p) => sum + p.taxCents, 0);
+    return { positions: projected, taxBreakdown: [...groups.values()], netTotalCents: netCents, taxTotalCents: taxCents,
+      voucherRedemptionTaxSnapshot: { formatVersion: 1, treatment: saleTax.treatment, saleReceiptId,
+        taxRate: single ? saleTax.taxRate : null, redeemedCents: amountCents,
+        alreadyTaxedGrossCents: single ? amountCents : 0, taxableGrossCents: single ? total - amountCents : total,
+        remainderCents: total - amountCents, netCents, taxCents } };
+  }
+
+  function validateVoucherRedemptionTaxReceipt(receipt) {
+    const fail = () => { throw new PersistenceError("VOUCHER_REDEMPTION_TAX_CONFLICT", "Die gespeicherten Steuerangaben der Gutscheineinlösung stimmen nicht überein."); };
+    const snapshot = receipt.voucherRedemptionTaxSnapshot;
+    if (!isPlainObject(snapshot) || snapshot.formatVersion !== 1 || receipt.receiptType !== "receipt"
+      || receipt.receiptKind === "voucher-sale" || receipt.voucherSaleTaxSnapshot != null
+      || receipt.taxSnapshot?.status !== "vat" || !receipt.voucherPayment || receipt.paymentStatus !== "paid") fail();
+    const expected = calculateVoucherRedemptionTax(receipt.positions, snapshot, receipt.voucherPayment.amountCents, snapshot.saleReceiptId);
+    if (!sameSerializableValue(snapshot, expected.voucherRedemptionTaxSnapshot)
+      || receipt.netTotalCents !== expected.netTotalCents || receipt.taxTotalCents !== expected.taxTotalCents
+      || !sameSerializableValue(receipt.taxBreakdown, expected.taxBreakdown)
+      || receipt.positions.some((p, i) => p.netCents !== expected.positions[i].netCents || p.taxCents !== expected.positions[i].taxCents)
+      || receipt.totalCents !== snapshot.taxableGrossCents + snapshot.alreadyTaxedGrossCents
+      || receipt.voucherPayment.balanceBeforeCents - receipt.voucherPayment.balanceAfterCents !== snapshot.redeemedCents
+      || (snapshot.remainderCents > 0
+        ? !trimmedString(receipt.remainderPayment?.method) || centsFrom(receipt.remainderPayment?.amountCents, receipt.remainderPayment?.amount) !== snapshot.remainderCents
+        : receipt.remainderPayment != null)) fail();
+  }
+
   function calculateVoucherSaleTax(valueCents, configuration) {
     const config = normalizeVoucherSettings(configuration);
     if (config.treatment === "unresolved") throw new PersistenceError("VOUCHER_SETUP_REQUIRED", "Bitte zuerst die Gutschein-Einrichtung unter Einstellungen → Gutscheine fachlich klären und speichern.");
@@ -3122,6 +3179,23 @@
       }
     });
 
+    receipts.filter(receipt => receipt.voucherPayment || receipt.voucherRedemptionTaxSnapshot).forEach(receipt => {
+      const snapshot = receipt.voucherRedemptionTaxSnapshot;
+      const voucher = voucherByReference.get(receipt.voucherReference);
+      const sale = voucher ? receipts.find(entry => entry.id === voucher.saleReceipt?.id) : null;
+      if (!snapshot && !sale?.voucherSaleTaxSnapshot) return; // Do not reclassify legacy redemptions.
+      if (!snapshot || !voucher || !sale?.voucherSaleTaxSnapshot || snapshot.saleReceiptId !== sale.id
+        || snapshot.treatment !== sale.voucherSaleTaxSnapshot.treatment
+        || snapshot.taxRate !== sale.voucherSaleTaxSnapshot.taxRate
+        || !voucher.configurationSnapshot?.configuration?.businessAreaIds.includes(receipt.businessAreaId)) {
+        addFinding("Die Gutscheineinlösung besitzt keinen passenden historischen Steuerkontext.",
+          "VOUCHER_REDEMPTION_TAX_CONFLICT", { vouchers: voucher ? [voucher] : [], receipts: [receipt] });
+      } else {
+        try { validateVoucherCommitInvariant("redemption", receipt, voucher); }
+        catch { addFinding("Die Gutscheineinlösung ist nicht vollständig gegengezeichnet.",
+          "VOUCHER_REDEMPTION_TAX_CONFLICT", { vouchers: [voucher], receipts: [receipt] }); }
+      }
+    });
     return Object.freeze({
       findings: Object.freeze(findings),
       summary: Object.freeze({
@@ -3161,7 +3235,10 @@
       || nullableStringId(receipt.voucherPayment?.reference) !== voucher.reference
       || !historyEntry
       || !redemptionReceipt
-      || !voucher.redemptionReferences.includes(receipt.number)) {
+      || !voucher.redemptionReferences.includes(receipt.number)
+      || (receipt.voucherRedemptionTaxSnapshot && (historyEntry.amountCents !== receipt.voucherPayment.amountCents
+        || historyEntry.balanceAfterCents !== receipt.voucherPayment.balanceAfterCents
+        || redemptionReceipt.amountCents !== receipt.voucherPayment.amountCents))) {
       throw voucherReceiptInvariantError(`Die Einlösung auf Beleg ${receipt.number} ist im Gutschein ${voucher.code} nicht eindeutig gegengezeichnet.`);
     }
     return Object.freeze({ redemptionReceiptId: receipt.id, voucherReference: voucher.reference });
@@ -6450,6 +6527,13 @@
                   throw new PersistenceError("UNSUPPORTED_FORMAT", "Für diese ältere Belegformatversion ist noch keine Migration verfügbar.");
                 }
                 writtenRecord = normalizeReceiptsRecord(requestedSnapshot, requestedSnapshot, tenantId).record;
+                writtenRecord.receipts.forEach(receipt => {
+                  const previous = existing?.receipts?.find(entry => entry.id === receipt.id);
+                  if (previous?.voucherRedemptionTaxSnapshot !== undefined
+                    && !sameSerializableValue(previous.voucherRedemptionTaxSnapshot, receipt.voucherRedemptionTaxSnapshot)) {
+                    throw new PersistenceError("VOUCHER_REDEMPTION_TAX_CONFLICT", "Der historische Steuerkontext einer Gutscheineinlösung darf nicht verändert oder entfernt werden.");
+                  }
+                });
                 writtenRecord = stripExcludedReceiptsData(mergePreservingUnknown(existing, writtenRecord));
                 validateCompanyEntityReferences(settings, {
                   receipts: writtenRecord,
@@ -6814,11 +6898,17 @@
       return { number: receiptNumber, sequence, year, profile };
     }
 
-    function prepareReceiptCommit(draft, existingSettings, requestedSettings, currentReceipts, voucherSale = null) {
+    function prepareReceiptCommit(draft, existingSettings, requestedSettings, currentReceipts, voucherSale = null, redemption = null) {
       const mergedSettings = prepareSettingsForReceiptCommit(existingSettings, requestedSettings);
       const existingById = currentReceipts.receipts.find(receipt => receipt.id === draft.id);
       if (existingById) {
         return { created: false, receipt: existingById, receiptsRecord: currentReceipts, settingsRecord: mergedSettings };
+      }
+      if (!redemption && draft.voucherPayment != null) {
+        throw new PersistenceError("VOUCHER_REDEMPTION_TAX_CONFLICT", "Eine Gutscheinzahlung muss über den atomaren Gutscheinabschluss gespeichert werden. Es wurde kein Beleg abgeschlossen.");
+      }
+      if (draft.voucherRedemptionTaxSnapshot !== undefined) {
+        throw new PersistenceError("VOUCHER_REDEMPTION_TAX_CONFLICT", "Einlösungssteuer wird ausschließlich beim atomaren Gutscheinabschluss berechnet.");
       }
       const completedAt = stableIso(draft.completedAt, stableIso(draft.createdAt, new Date().toISOString()));
       const businessAreaId = nullableStringId(draft.businessAreaId)
@@ -6907,6 +6997,11 @@
           status: companyProfile.taxSettings.status,
           notice: companyProfile.taxSettings.status === "small-business" ? "Steuerbefreiung für Kleinunternehmer gemäß § 19 UStG." : ""
         };
+        if (redemption?.sale?.voucherSaleTaxSnapshot) {
+          if (companyProfile.taxSettings.status !== "vat") throw new PersistenceError("VOUCHER_TAX_STATUS_UNSUPPORTED", "Der Steuerstatus hat sich geändert. Diese Gutscheineinlösung muss fachlich geklärt werden.");
+          const projection = calculateVoucherRedemptionTax(pending.positions, redemption.sale.voucherSaleTaxSnapshot, redemption.amountCents, redemption.sale.id);
+          draft = { ...draft, ...projection, netTotal: projection.netTotalCents / 100, taxTotal: projection.taxTotalCents / 100 };
+        }
       }
       const allocated = allocateReceiptNumber(mergedSettings, companyProfile.id, "receipt", completedAt, currentReceipts, draft.date);
       const receipt = normalizeReceiptEntry({
@@ -7322,7 +7417,24 @@
                   if (sale?.voucherSaleTaxSnapshot && !voucher.configurationSnapshot.configuration.businessAreaIds.includes(
                     redemptionAreaId
                   )) throw new PersistenceError("VOUCHER_AREA_NOT_ALLOWED", "Dieser Gutschein ist in diesem Geschäftsbereich nicht gültig.");
-                  if (sale?.voucherSaleTaxSnapshot?.taxableAtSale === true) throw new PersistenceError("VOUCHER_REDEMPTION_NOT_READY", "Die Einlösung neuer Einzweckgutscheine ist bis zur Fertigstellung des steuerlichen Einlöseablaufs noch nicht freigegeben.");
+                  if (sale?.voucherSaleTaxSnapshot) {
+                    validateVoucherCommitInvariant("sale", sale, voucher);
+                    const total = centsFrom(draft.totalCents, draft.total);
+                    const remainder = total - input.amountCents;
+                    const profile = companyProfileForBusinessArea(settingsRequest.result || requestedSettings, redemptionAreaId);
+                    if (profile.taxSettings.status !== "vat"
+                      || !["de", "deu", "deutschland"].includes(trimmedString(profile.company.country).toLocaleLowerCase("de-DE"))) {
+                      throw new PersistenceError("VOUCHER_TAX_STATUS_UNSUPPORTED", "Steuerstatus oder Unternehmenssitz haben sich geändert. Diese Gutscheineinlösung muss fachlich geklärt werden.");
+                    }
+                    const payment = draft.remainderPayment;
+                    if (draft.paymentStatus !== "paid" || input.amountCents !== Math.min(total, voucher.currentValueCents)
+                      || (remainder > 0 ? !isPlainObject(payment)
+                        || centsFrom(payment.amountCents, payment.amount) !== remainder
+                        || !profile.paymentChoices.some(choice => choice.active && choice.id !== "voucher" && choice.title === payment.method)
+                        : payment != null)) {
+                      throw new PersistenceError("VOUCHER_PAYMENT_CONFLICT", "Bitte den Gutscheinbetrag und genau eine aktive Zahlungsart für die vollständige Restzahlung prüfen.");
+                    }
+                  }
                   if (voucher.status === "cancelled") throw new PersistenceError("VOUCHER_CANCELLED", "Dieser Gutschein wurde storniert.");
                   if (!["active", "partially_redeemed"].includes(voucher.status) || voucher.currentValueCents <= 0) {
                     throw new PersistenceError("VOUCHER_REDEEMED", "Dieser Gutschein wurde bereits vollständig eingelöst.");
@@ -7349,7 +7461,7 @@
                   };
                   const prescriptionDraft = applyPrescriptionAtCommit(redemptionDraft, prescriptionSelection, settingsRequest.result,
                     customersRequest.result, prescriptionsRequest.result, currentReceipts, tenantId);
-                  const preparedReceipt = prepareReceiptCommit(prescriptionDraft, settingsRequest.result, requestedSettings, currentReceipts);
+                  const preparedReceipt = prepareReceiptCommit(prescriptionDraft, settingsRequest.result, requestedSettings, currentReceipts, null, { sale, amountCents: input.amountCents });
                   if (voucher.companyId !== preparedReceipt.receipt.companyId) {
                     throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Gutschein und Einlösungsbeleg gehören zu unterschiedlichen Unternehmensprofilen.");
                   }
@@ -7655,7 +7767,7 @@
         if (!source || source.receiptType !== "receipt") {
           throw new PersistenceError("RECEIPT_NOT_FOUND", "Der Ursprungsbeleg wurde nicht gefunden.");
         }
-        if (source.voucherSaleTaxSnapshot) throw new PersistenceError("VOUCHER_CORRECTION_NOT_READY", "Für diesen Gutscheinverkauf ist der besondere Korrekturablauf noch nicht freigegeben.");
+        if (source.voucherSaleTaxSnapshot || source.voucherRedemptionTaxSnapshot) throw new PersistenceError("VOUCHER_CORRECTION_NOT_READY", "Für diesen Gutscheinvorgang ist der besondere Korrekturablauf noch nicht freigegeben.");
         assertCompanyProductive(settings, source.companyId, appBuild);
         if (nullableStringId(draft.companyId) && draft.companyId !== source.companyId) {
           throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Der Korrekturbeleg gehört nicht zum Unternehmensprofil des Ursprungsbelegs.");
@@ -8164,6 +8276,7 @@
     normalizeSettingsRecord,
     normalizeVoucherSettings,
     calculateVoucherSaleTax,
+    calculateVoucherRedemptionTax,
     companyVoucherSettings,
     setCompanyVoucherSettings,
     createVoucherConfigurationSnapshot,

@@ -324,6 +324,19 @@
     }));
   }
 
+  function voucherRedemptionDraftFixture(id, grossCents, rate = 19, balanceCents = 10000) {
+    const tax = api.calculateReceiptTax(grossCents, rate, "vat");
+    const remainder = Math.max(0, grossCents - balanceCents);
+    return receiptDraftFixture(id, {
+      total: grossCents / 100, originalTotal: grossCents / 100, netTotal: tax.netCents / 100, taxTotal: tax.taxCents / 100,
+      items: [{ type: "service", title: "Eingelöste Testleistung", quantity: 1, unitPrice: grossCents / 100,
+        total: grossCents / 100, taxRate: rate, netTotal: tax.netCents / 100, taxAmount: tax.taxCents / 100 }],
+      taxGroups: [{ rate, gross: grossCents / 100, net: tax.netCents / 100, tax: tax.taxCents / 100 }],
+      paymentMethod: remainder ? "Gutschein + Bar" : "Gutschein",
+      remainderPayment: remainder ? { method: "Bar", amount: remainder / 100 } : null
+    });
+  }
+
   function legacyLicenseFixture(tenantId, overrides = {}) {
     return {
       formatVersion: 1,
@@ -4999,6 +5012,49 @@
       return () => { frame.contentWindow.Date = OriginalDate; };
     }
     return [
+      ...[320, 390].flatMap(width => ["single-purpose", "multi-purpose"].map(treatment => ({
+        name: `COMPLIANCE-004E: Checkout mit Gutschein und Zuzahlung ${treatment} bei ${width} px`,
+        run: async () => {
+          const test = await fixture(`redemption-checkout-${width}-${treatment}`, "first", "completed", width);
+          await runWithCleanup(async () => {
+            const initial = await test.client.exportTenantSnapshot();
+            const settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+              formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? 19 : null,
+              businessAreaIds: ["hair"], redemptionTerms: "Bestätigtes Testangebot", confirmedAt: "2020-01-01T10:00:00.000Z"
+            });
+            await test.client.writeSettings(settings);
+            const voucher = voucherDraftFixture(`ui-redemption-${width}-${treatment}`, { issuedValue: 1, currentValue: 1 });
+            const sale = await test.client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, settings, initial.stores.receipts, initial.stores.vouchers);
+            const frame = await test.open();
+            const doc = () => frame.contentDocument;
+            frame.contentWindow.location.hash = "#/home";
+            await waitFor(() => doc().querySelector('[data-action="new-receipt"]'));
+            doc().querySelector('[data-action="new-receipt"]').click();
+            await waitFor(() => doc().querySelector('[data-toggle-item]'));
+            doc().querySelector('[data-toggle-item]').click();
+            doc().querySelector('[data-route="checkout"]').click();
+            await waitFor(() => doc().querySelector('[data-payment-choice="voucher"]'));
+            doc().querySelector('[data-payment-choice="voucher"]').click();
+            doc().querySelector('#checkoutVoucherCode').value = voucher.code;
+            doc().querySelector('#checkoutVoucherCode').dispatchEvent(new frame.contentWindow.Event('input', { bubbles: true }));
+            doc().querySelector('[data-action="checkout-voucher-code"]').click();
+            await waitFor(() => doc().querySelector('.checkout-voucher-selected'));
+            assert(doc().querySelector('.checkout-voucher-selected').textContent.includes(treatment === "single-purpose" ? "bereits beim Verkauf" : "tatsächlichen Leistungen"), "Steuerhinweis fehlt im Checkout");
+            doc().querySelector('[data-voucher-remainder-payment="cash"]').click();
+            assert(doc().documentElement.scrollWidth <= width, "Einlösungscheckout läuft horizontal über");
+            doc().querySelector('[data-action="finish-demo"]').click();
+            await waitFor(() => doc().querySelector('.receipt-success-page'));
+            const after = await test.client.exportTenantSnapshot();
+            const receipt = after.stores.receipts.receipts.find(r => r.voucherRedemptionTaxSnapshot?.saleReceiptId === sale.receipt.id);
+            assert(receipt, "UI-Einlösung nicht gespeichert");
+            assertEqual(receipt.voucherPayment.amountCents, 100, "UI verlor Gutscheinanteil");
+            assertEqual(receipt.remainderPayment.amountCents ?? Math.round(receipt.remainderPayment.amount * 100), receipt.totalCents - 100, "UI verlor Zuzahlung");
+            const expected = api.calculateReceiptTax(receipt.totalCents - (treatment === "single-purpose" ? 100 : 0), 19, "vat");
+            assertEqual(receipt.taxTotalCents, expected.taxCents, "UI doppelt besteuert");
+            assertDeepEqual(frame.contentWindow.FRECKA_PRESCRIPTION_UI_ERRORS, [], "UI-Einlösung verursacht Laufzeitfehler");
+          }, test.clean);
+        }
+      }))),
       ...[320, 390].flatMap(width => ["unresolved", "single-purpose", "multi-purpose"].map(treatment => ({
         name: `COMPLIANCE-004D: Verkaufsoberfläche ${treatment} bei ${width} px`,
         run: async () => {
@@ -6336,6 +6392,194 @@
           assertThrows(() => qrApi.parseAppLink("#/voucher/", "https://app.example.invalid/frecka/"), "QR_REFERENCE_INVALID", "Unvollständiger Gutscheinlink");
         }
       },
+      ...["single-purpose", "multi-purpose"].map(treatment => ({
+        name: `COMPLIANCE-004E: normaler Belegabschluss weist ${treatment}-Gutscheinzahlung ohne atomare Einlösung ab`,
+        run: async () => {
+          const client = context.makeClient(`redemption-writer-guard-${treatment}`);
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+            formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? 19 : null,
+            businessAreaIds: ["hair"], redemptionTerms: "Bestätigtes Testangebot", confirmedAt: "2020-01-01T10:00:00.000Z"
+          });
+          await client.restoreTenantSnapshot(initial);
+          const voucher = voucherDraftFixture(`writer-guard-${treatment}`);
+          const sale = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher,
+            initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+          const before = await client.exportTenantSnapshot();
+          for (const withReference of [false, true]) {
+            const draft = voucherRedemptionDraftFixture(`bypass-${treatment}-${withReference}`, 13000);
+            draft.voucherPayment = { reference: voucher.reference, code: voucher.code, amount: 100, balanceBefore: 100, balanceAfter: 0 };
+            if (withReference) draft.voucherReference = voucher.reference;
+            const inputBefore = clone(draft);
+            await assertRejects(() => client.commitReceipt(draft, sale.settingsRecord, sale.receiptsRecord),
+              "VOUCHER_REDEMPTION_TAX_CONFLICT", "Gutscheinzahlung im normalen Writer");
+            assertDeepEqual(draft, inputBefore, "Abweisung verändert den Aufruferentwurf");
+            assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores,
+              "Abweisung verändert Nummern, Belege, Gutscheinrestwert oder Historie");
+          }
+          const normal = await client.commitReceipt(receiptDraftFixture(`normal-after-guard-${treatment}`), sale.settingsRecord, sale.receiptsRecord);
+          assertEqual(normal.receipt.number, "2030-000078", "Abgewiesener Umgehungsversuch verbraucht eine Nummer");
+          assertEqual(normal.receipt.taxTotalCents, 623, "Normalbeleg berechnet falsche Steuer");
+          assertDeepEqual((await client.readVouchers()).vouchers.find(v => v.id === sale.voucher.id), sale.voucher, "Normalbeleg verändert Gutschein");
+          const draft = voucherRedemptionDraftFixture(`atomic-after-guard-${treatment}`, 13000);
+          const input = { voucherReference: voucher.reference, amountCents: 10000, occurredAt: "2030-01-06T12:00:00.000Z" };
+          const redeemed = await client.commitVoucherRedemption(draft, input, normal.settingsRecord, normal.receiptsRecord, sale.vouchersRecord);
+          assertEqual(redeemed.receipt.taxTotalCents, treatment === "single-purpose" ? 479 : 2076, "Atomarer Writer besteuert falschen Anteil");
+          assertEqual(redeemed.voucher.currentValueCents, 0, "Atomarer Writer verbraucht Gutschein nicht");
+          const after = await client.exportTenantSnapshot();
+          const retry = await client.commitReceipt(redeemed.receipt, redeemed.settingsRecord, redeemed.receiptsRecord);
+          assertEqual(retry.created, false, "Wiederholung eines gespeicherten Belegs wird blockiert oder doppelt angelegt");
+          assertDeepEqual(retry.receipt, redeemed.receipt, "Wiederholung verändert historischen Einlösungsbeleg");
+          assertEqual((await client.commitVoucherRedemption(draft, input, redeemed.settingsRecord, redeemed.receiptsRecord, redeemed.vouchersRecord)).created, false,
+            "Wiederholte atomare Einlösung wird doppelt verbucht");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, after.stores, "Wiederholung verändert Belege, Nummern, Restwert oder Historie");
+        }
+      })),
+      ...["single-purpose", "multi-purpose"].flatMap(treatment => [6500, 10000, 13000].map(gross => ({
+        name: `COMPLIANCE-004E: ${treatment} Teil/Voll/Zuzahlung ${gross}, Dokument, Restore und Idempotenz`,
+        run: async () => {
+          const client = context.makeClient(`redemption-tax-${treatment}-${gross}`);
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+            formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? 19 : null, businessAreaIds: ["hair"],
+            redemptionTerms: "Bestätigtes inländisches Testangebot.", confirmedAt: "2020-01-01T10:00:00.000Z"
+          });
+          await client.restoreTenantSnapshot(initial);
+          const voucher = voucherDraftFixture(`redemption-${treatment}-${gross}`);
+          const sale = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+          // Later settings must not reclassify an already sold voucher.
+          const changed = api.setCompanyVoucherSettings(sale.settingsRecord, sale.receipt.companyId, {
+            formatVersion: 1, treatment: "unresolved", taxRate: null, businessAreaIds: [], redemptionTerms: "", confirmedAt: null
+          });
+          await client.writeSettings(changed);
+          const draft = voucherRedemptionDraftFixture(`redeem-${gross}`, gross);
+          const input = { voucherReference: voucher.reference, amountCents: Math.min(gross, 10000), occurredAt: "2030-01-06T12:00:00.000Z" };
+          const result = await client.commitVoucherRedemption(draft, input, changed, sale.receiptsRecord, sale.vouchersRecord);
+          const taxable = treatment === "single-purpose" ? Math.max(0, gross - 10000) : gross;
+          const expected = api.calculateReceiptTax(taxable, 19, "vat");
+          assertEqual(result.receipt.taxTotalCents, expected.taxCents, "Einlösung besteuert falschen Anteil");
+          assertEqual(result.receipt.netTotalCents, expected.netCents, "Steuerliches Netto falsch");
+          assertEqual(result.receipt.totalCents, gross, "Leistungswert verändert");
+          assertEqual(result.voucher.currentValueCents, Math.max(0, 10000 - gross), "Restwert falsch");
+          assertEqual(result.voucher.history.at(-1).amountCents, input.amountCents, "Historie verliert Gutscheinanteil");
+          assertEqual(result.receipt.voucherRedemptionTaxSnapshot.saleReceiptId, sale.receipt.id, "Verkaufskontext fehlt");
+          assertDeepEqual(result.receiptsRecord.receipts.find(r => r.id === sale.receipt.id), sale.receipt, "Verkaufsbeleg nachträglich verändert");
+          assertEqual((await client.commitVoucherRedemption(draft, input, changed, sale.receiptsRecord, sale.vouchersRecord)).created, false, "Wiederholung verbucht doppelt");
+          const snapshot = await client.exportTenantSnapshot();
+          const removedTax = clone(snapshot.stores.receipts);
+          delete removedTax.receipts.find(r => r.id === result.receipt.id).voucherRedemptionTaxSnapshot;
+          await assertRejects(() => client.writeReceipts(removedTax), "VOUCHER_REDEMPTION_TAX_CONFLICT", "Historischer Einlösungssteuerkontext entfernbar");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, snapshot.stores, "Abgewiesene Snapshotentfernung schrieb Daten");
+          // A fully covered single-purpose receipt would regain a legacy zero-tax group
+          // without its marker. The existing lossless-backup guard rejects that even earlier.
+          assertThrows(() => client.validateTenantSnapshot({ ...snapshot, stores: { ...snapshot.stores, receipts: removedTax } }),
+            treatment === "single-purpose" && gross <= 10000 ? "BACKUP_VALIDATION_FAILED" : "VOUCHER_RECEIPT_INVARIANT_INVALID", "Entfernter Steuerkontext im Restore");
+          const bad = clone(snapshot);
+          bad.stores.receipts.receipts.find(r => r.id === result.receipt.id).voucherRedemptionTaxSnapshot.taxCents += 1;
+          assertThrows(() => client.validateTenantSnapshot(bad), "VOUCHER_REDEMPTION_TAX_CONFLICT", "Widersprüchliche Einlösungssteuer im Restore");
+          const badLink = clone(snapshot);
+          badLink.stores.receipts.receipts.find(r => r.id === result.receipt.id).voucherRedemptionTaxSnapshot.saleReceiptId = "missing-sale";
+          assertThrows(() => client.validateTenantSnapshot(badLink), "VOUCHER_RECEIPT_INVARIANT_INVALID", "Fremder Verkaufsbeleg im Restore");
+          const model = documentApi.createReceiptDocumentModel(result.receipt, documentOptions());
+          const pdfText = visiblePdfText(await globalThis.PDFLib.PDFDocument.load(await documentApi.createPdfBytes(model)));
+          assert(pdfText.includes(treatment === "single-purpose" ? "bereits beim Verkauf versteuert" : "tatsächlichen Leistungen"), "PDF erklärt Steuerereignis nicht");
+          const publicBundle = await publicDocumentApi.createPublicBundle(model, { qrService: qrApi, baseUrl: "https://app.example.invalid/frecka/" });
+          const external = (await publicDocumentApi.decodePublicLink(publicBundle.link, { qrService: qrApi })).model;
+          assertEqual(external.totals.taxCents, expected.taxCents, "Public-Beleg ändert Steuer");
+          assert(external.texts.footer.includes(treatment === "single-purpose" ? "kein erneuter" : "Mehrzweck"), "Public-Beleg verliert Steuerabgrenzung");
+          assertEqual(external.issuer.taxNumber, "", "Steuerkennung im öffentlichen Payload");
+          const encrypted = await backupApi.encryptTenantSnapshot(snapshot, "Sicheres Testkennwort 2030");
+          await client.restoreTenantSnapshot(await backupApi.decryptTenantSnapshot(encrypted, "Sicheres Testkennwort 2030"));
+          client.closeDatabase();
+          assertDeepEqual((await client.readReceipts()).receipts.find(r => r.id === result.receipt.id), result.receipt, "Reload/Restore verändert Einlösung");
+          await assertRejects(() => client.commitReceiptCorrection(result.receipt.id, { id: "redemption-correction", type: "cancellation", total: -gross / 100 }, result.receiptsRecord), "VOUCHER_CORRECTION_NOT_READY", "Ungestützter Korrekturpfad offen");
+        }
+      }))),
+      ...["single-purpose", "multi-purpose"].map(treatment => ({
+        name: `COMPLIANCE-004E: ${treatment} wiederholte Teil-Einlösung und Schreibabbruch`,
+        run: async () => {
+          const client = context.makeClient(`redemption-sequence-${treatment}`);
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+            formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? 7 : null, businessAreaIds: ["hair"],
+            redemptionTerms: "Bestätigtes Angebot", confirmedAt: "2020-01-01T10:00:00.000Z"
+          });
+          await client.restoreTenantSnapshot(initial);
+          const voucher = voucherDraftFixture(`sequence-${treatment}`);
+          let result = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+          const before = await client.exportTenantSnapshot();
+          const draft = voucherRedemptionDraftFixture("sequence-first", 6500, 7);
+          const input = { voucherReference: voucher.reference, amountCents: 6500, occurredAt: "2030-01-06T12:00:00.000Z" };
+          const originalPut = IDBObjectStore.prototype.put;
+          let aborted = false;
+          try {
+            IDBObjectStore.prototype.put = function (...args) {
+              const request = originalPut.apply(this, args);
+              if (!aborted && this.name === "vouchers") { aborted = true; const tx = this.transaction; queueMicrotask(() => tx.abort()); }
+              return request;
+            };
+            await assertRejects(() => client.commitVoucherRedemption(draft, input, result.settingsRecord, result.receiptsRecord, result.vouchersRecord), "VOUCHER_COMMIT_FAILED", "Einlösungsabbruch");
+          } finally { IDBObjectStore.prototype.put = originalPut; }
+          assert(aborted, "Kein echter Schreibabbruch");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abbruch veränderte Restwert, Nummern oder Steuer");
+          result = await client.commitVoucherRedemption(draft, input, result.settingsRecord, result.receiptsRecord, result.vouchersRecord);
+          const second = voucherRedemptionDraftFixture("sequence-second", 6500, 7, 3500);
+          result = await client.commitVoucherRedemption(second, { ...input, amountCents: 3500 }, result.settingsRecord, result.receiptsRecord, result.vouchersRecord);
+          assertEqual(result.voucher.currentValueCents, 0, "Restwert nach zweiter Einlösung falsch");
+          assertEqual(result.voucher.status, "redeemed", "Nicht vollständig eingelöst");
+          assertEqual(result.voucher.history.length, 3, "Historie nicht genau Verkauf plus zwei Einlösungen");
+          assertEqual(result.receipt.taxTotalCents, api.calculateReceiptTax(treatment === "single-purpose" ? 3000 : 6500, 7, "vat").taxCents, "Zweite Einlösung doppelt besteuert");
+        }
+      })),
+      {
+        name: "COMPLIANCE-004E: gemischte Mehrzwecksätze, Centaufteilung und negative Zahlungsfälle",
+        run: async () => {
+          for (const amount of [1, 2, 3, 5]) {
+            const result = api.calculateVoucherRedemptionTax([{ totalCents: 1, taxRate: 19 }, { totalCents: 2, taxRate: 19 }, { totalCents: 2, taxRate: 19 }], { treatment: "single-purpose", taxRate: 19 }, amount, "sale-cent");
+            assertEqual(result.netTotalCents + result.taxTotalCents, 5 - amount, "Centaufteilung verliert Betrag");
+          }
+          const client = context.makeClient("redemption-mixed");
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          await client.restoreTenantSnapshot(initial);
+          const settings = await configuredVoucherSaleFixture(client, initial.stores.settings);
+          const voucher = voucherDraftFixture("mixed-tax");
+          const sale = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, settings, initial.stores.receipts, initial.stores.vouchers);
+          const before = await client.exportTenantSnapshot();
+          for (const invalid of ["missing", "wrong-amount", "wrong-method", "open", "too-little"]) {
+            const draft = voucherRedemptionDraftFixture(`negative-${invalid}`, 13000);
+            if (invalid === "missing") draft.remainderPayment = null;
+            if (invalid === "wrong-amount") draft.remainderPayment.amount = 29;
+            if (invalid === "wrong-method") draft.remainderPayment.method = "Gutschein";
+            if (invalid === "open") draft.paymentStatus = "open";
+            await assertRejects(() => client.commitVoucherRedemption(draft, { voucherReference: voucher.reference, amountCents: invalid === "too-little" ? 9000 : 10000 }, sale.settingsRecord, sale.receiptsRecord, sale.vouchersRecord), "VOUCHER_PAYMENT_CONFLICT", invalid);
+            assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Ungültige Zahlung schrieb Daten");
+          }
+          for (const invalid of ["small-business", "undecided", "foreign-country"]) {
+            const changed = clone(sale.settingsRecord);
+            const profile = api.activeCompanyProfile(changed);
+            if (invalid === "foreign-country") profile.company.country = "Österreich";
+            else profile.taxSettings.status = invalid;
+            await client.writeSettings(changed);
+            const changedBefore = await client.exportTenantSnapshot();
+            await assertRejects(() => client.commitVoucherRedemption(voucherRedemptionDraftFixture(`changed-${invalid}`, 13000), {
+              voucherReference: voucher.reference, amountCents: 10000
+            }, sale.settingsRecord, sale.receiptsRecord, sale.vouchersRecord), "VOUCHER_TAX_STATUS_UNSUPPORTED", "Veralteter Aufruferstand nach Steuerstatus-/Sitzwechsel");
+            assertDeepEqual((await client.exportTenantSnapshot()).stores, changedBefore.stores, "Abgewiesener Statuswechsel verbuchte Einlösung");
+          }
+          await client.writeSettings(sale.settingsRecord);
+          const draft = voucherRedemptionDraftFixture("mixed-tax-redemption", 13000);
+          draft.items = [
+            { type: "service", title: "Satz 19", quantity: 1, unitPrice: 119, total: 119, taxRate: 19, netTotal: 100, taxAmount: 19 },
+            { type: "product", title: "Satz 7", quantity: 1, unitPrice: 10.7, total: 10.7, taxRate: 7, netTotal: 10, taxAmount: .7 },
+            { type: "product", title: "Nullsatz", quantity: 1, unitPrice: .3, total: .3, taxRate: 0, netTotal: .3, taxAmount: 0 }
+          ];
+          draft.netTotal = 110.3; draft.taxTotal = 19.7;
+          draft.taxGroups = [{ rate: 19, net: 100, tax: 19, gross: 119 }, { rate: 7, net: 10, tax: .7, gross: 10.7 }, { rate: 0, net: .3, tax: 0, gross: .3 }];
+          const result = await client.commitVoucherRedemption(draft, { voucherReference: voucher.reference, amountCents: 10000 }, sale.settingsRecord, sale.receiptsRecord, sale.vouchersRecord);
+          assertEqual(result.receipt.taxTotalCents, 1970, "Mehrzweck besteuert nur Zuzahlung statt Leistung");
+          assertEqual(result.receipt.taxBreakdown.length, 3, "Gemischte Sätze verloren");
+        }
+      },
       {
         name: "COMPLIANCE-004D: Centberechnung trennt Einzwecksteuer und nicht steuerbare Mehrzweckausgabe",
         run: async () => {
@@ -6373,9 +6617,11 @@
           tampered.stores.receipts.receipts.find(receipt => receipt.id === result.receipt.id).voucherSaleTaxSnapshot.taxCents += 1;
           assertThrows(() => client.validateTenantSnapshot(tampered), "VOUCHER_TAX_CONFLICT", "Widersprüchliche Verkaufssteuer im Restore");
           if (treatment === "single-purpose") {
-            await assertRejects(() => client.commitVoucherRedemption(receiptDraftFixture("tax-redemption-not-ready", { voucherReference: voucher.reference }), {
+            await assertRejects(() => client.commitVoucherRedemption(receiptDraftFixture("tax-redemption-wrong-rate", { voucherReference: voucher.reference,
+              items: [{ type: "service", title: "Falscher Satz", quantity: 1, unitPrice: 39, total: 39, taxRate: 0, netTotal: 39, taxAmount: 0 }],
+              netTotal: 39, taxTotal: 0, taxGroups: [{ rate: 0, net: 39, tax: 0, gross: 39 }] }), {
               voucherReference: voucher.reference, amountCents: 3900, occurredAt: "2030-01-06T12:00:00.000Z"
-            }, result.settingsRecord, result.receiptsRecord, result.vouchersRecord), "VOUCHER_REDEMPTION_NOT_READY", "Schutz vor doppelter Besteuerung");
+            }, result.settingsRecord, result.receiptsRecord, result.vouchersRecord), "VOUCHER_REDEMPTION_TAX_CONFLICT", "Schutz vor unpassendem Einzwecksatz");
             assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abgewiesene Einlösung veränderte Daten");
           } else {
             await assertRejects(() => client.commitVoucherRedemption(receiptDraftFixture("tax-redemption-wrong-area", { voucherReference: voucher.reference, businessAreaId: "coaching" }), {

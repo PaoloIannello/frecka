@@ -1794,9 +1794,9 @@
       state.checkoutVoucherError = "Dieser Gutschein ist in diesem Geschäftsbereich nicht gültig.";
       return false;
     }
-    if (sale?.voucherSaleTaxSnapshot?.taxableAtSale === true) {
-      state.checkoutVoucherError = "Die Einlösung neuer Einzweckgutscheine ist bis zur Fertigstellung des steuerlichen Einlöseablaufs noch nicht freigegeben.";
-      return false;
+    if (sale?.voucherSaleTaxSnapshot) {
+      try { checkoutVoucherTaxProjection(voucher); }
+      catch (error) { state.checkoutVoucherError = error.userMessage; return false; }
     }
     if (voucher.status === "cancelled") {
       state.checkoutVoucherError = "Dieser Gutschein wurde storniert.";
@@ -1846,6 +1846,26 @@
       balanceAfter: Math.round((balanceBefore - voucherAmount) * 100) / 100,
       remainder: Math.round((total - voucherAmount) * 100) / 100
     };
+  }
+
+  function checkoutVoucherTaxProjection(voucher) {
+    const sale = data.receipts.find(receipt => receipt.id === voucher?.saleReceipt?.id);
+    if (!sale?.voucherSaleTaxSnapshot) return null;
+    return persistence.calculateVoucherRedemptionTax(state.cart.map(item => ({
+      totalCents: Math.round(Number(item.price || 0) * Number(item.quantity || 1) * 100),
+      taxRate: Number(item.taxRate ?? data.taxSettings.defaultRate ?? 19)
+    })), sale.voucherSaleTaxSnapshot, Math.round(checkoutVoucherAmounts(voucher).voucherAmount * 100), sale.id);
+  }
+
+  function checkoutVoucherTaxNote(voucher) {
+    try {
+      const projection = checkoutVoucherTaxProjection(voucher);
+      const tax = projection?.voucherRedemptionTaxSnapshot;
+      if (!tax) return "";
+      return `<p class="settings-neutral-note">${tax.treatment === "single-purpose"
+        ? `Einzweckgutschein: ${formatCurrency(tax.alreadyTaxedGrossCents / 100)} bereits beim Verkauf versteuert. ${tax.remainderCents > 0 ? `Nur die Zuzahlung wird jetzt versteuert: enthaltene Umsatzsteuer ${formatCurrency(tax.taxCents / 100)}.` : "Keine erneute Umsatzsteuer bei dieser Einlösung."}`
+        : `Mehrzweckgutschein: Umsatzsteuer auf die tatsächlichen Leistungen insgesamt ${formatCurrency(tax.taxCents / 100)}; der Gutschein ist ein Zahlungsmittel.`}</p>`;
+    } catch (error) { return `<p role="alert" class="settings-save-notice is-error">${escapeHtml(error.userMessage)}</p>`; }
   }
 
   async function finishReceipt(leavePaymentOpen = false) {
@@ -2164,7 +2184,9 @@
       const storedReceipt = data.receipts.find(entry => entry.id === committed.receipt.id) || committed.receipt;
       state.finishedReceipt = storedReceipt;
     } catch (error) {
-      logPersistenceError("Belegabschluss fehlgeschlagen", error);
+      if (!["VOUCHER_REDEMPTION_TAX_CONFLICT", "VOUCHER_PAYMENT_CONFLICT", "VOUCHER_TAX_STATUS_UNSUPPORTED", "VOUCHER_AREA_NOT_ALLOWED"].includes(error.code)) {
+        logPersistenceError("Belegabschluss fehlgeschlagen", error);
+      }
       state.checkoutSubmitting = false;
       if (String(error?.code || "").startsWith("PRESCRIPTION_")) {
         state.checkoutPrescriptionReview = null;
@@ -2410,6 +2432,7 @@
             ${voucherAmounts.balanceAfter <= 0 ? `<div><span>Status danach</span><strong>Vollständig eingelöst</strong></div>` : ""}
             ${voucherAmounts.remainder > 0 ? `<div class="checkout-voucher-remainder"><span>Restzahlung</span><strong>${formatCurrency(voucherAmounts.remainder)}</strong></div>` : ""}
           </div>
+          ${checkoutVoucherTaxNote(checkoutVoucher)}
           ${voucherAmounts.remainder > 0 ? `<div class="checkout-remainder-payment"><span>Restzahlung mit</span><div role="group" aria-label="Zahlungsart für Restzahlung">${activeNormalPaymentChoices().map(choice => `<button class="${state.checkoutVoucherRemainderPayment === choice.id ? "is-selected" : ""}" type="button" data-voucher-remainder-payment="${choice.id}" aria-pressed="${state.checkoutVoucherRemainderPayment === choice.id}"><span aria-hidden="true">${choice.icon}</span><strong>${choice.title}</strong></button>`).join("")}</div></div>` : ""}
         </div>` : ""}
       </section>` : ""}
@@ -3911,7 +3934,7 @@
         <h1 class="flow-title">Gutschein verkaufen</h1>
         <p class="page-copy">Wert und Zahlungsart wählen. Bei Einzweckgutscheinen über 250 € ist ein Kunde mit vollständiger Anschrift erforderlich.</p>
       </div>
-      ${setupReady ? `<p class="settings-neutral-note">${configuration.treatment === "single-purpose" ? `Einzweckgutschein · Umsatzsteuer beim Verkauf: ${escapeHtml(configuration.taxRate)} %. Einlösung neuer Einzweckgutscheine folgt im nächsten Entwicklungsblock.` : "Mehrzweckgutschein · Ausgabe nicht umsatzsteuerbar; steuerliche Behandlung der Leistung bei Einlösung."}</p>` : '<div class="settings-save-notice is-error" role="alert">Für diesen Geschäftsbereich ist der Gutscheinverkauf noch nicht fachlich eingerichtet. Bitte unter Einstellungen → Gutscheine klären und speichern.</div><button class="button button-secondary" type="button" data-route="settings-vouchers">Gutschein-Einrichtung öffnen</button>'}
+      ${setupReady ? `<p class="settings-neutral-note">${configuration.treatment === "single-purpose" ? `Einzweckgutschein · Umsatzsteuer beim Verkauf: ${escapeHtml(configuration.taxRate)} %. Bei Einlösung wird nur eine mögliche Zuzahlung neu versteuert.` : "Mehrzweckgutschein · Ausgabe nicht umsatzsteuerbar; steuerliche Behandlung der Leistung bei Einlösung."}</p>` : '<div class="settings-save-notice is-error" role="alert">Für diesen Geschäftsbereich ist der Gutscheinverkauf noch nicht fachlich eingerichtet. Bitte unter Einstellungen → Gutscheine klären und speichern.</div><button class="button button-secondary" type="button" data-route="settings-vouchers">Gutschein-Einrichtung öffnen</button>'}
 
       ${completedVoucher ? `<div class="voucher-notice" role="status">Dieser Verkauf wurde bereits abgeschlossen. Eine erneute Bestätigung erzeugt weder Gutschein noch Beleg.</div>` : ""}
 
@@ -5260,7 +5283,7 @@
         <p class="eyebrow">Einstellungen</p><h1 class="flow-title">Gutscheine</h1>
         <p class="page-copy">Nur für ${escapeHtml(companyDisplayName(data.company))}. Keine Gültigkeit in anderen Unternehmensprofilen.</p>
       </div>
-      <p class="settings-save-notice" id="voucherSettingsStage">Zwischenstand: Neue Gutscheinverkäufe verwenden diese Einrichtung. Die Einlösung neuer Einzweckgutscheine ist noch gesperrt; Einlöseablauf und Exporttrennung werden gesondert fertiggestellt. Noch keine vollständige steuerliche Betriebsfreigabe.</p>
+      <p class="settings-save-notice" id="voucherSettingsStage">Zwischenstand: Neue Gutscheinverkäufe und Einlösungen verwenden den festgehaltenen Steuerkontext. Exporttrennung und besondere Korrekturen werden gesondert fertiggestellt. Noch keine vollständige steuerliche Betriebsfreigabe.</p>
       <div id="voucherSettingsNotice" class="settings-save-notice" role="status" tabindex="-1" hidden></div>
       <form id="voucherSettingsForm" class="settings-form" data-company-id="${escapeHtml(companyId)}" novalidate>
         <section class="settings-form-card settings-single-column">
