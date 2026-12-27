@@ -35,7 +35,13 @@
         ["Gutschrift", "credit"],
         ["Rechnungsform", "invoiceKind"],
         ["Leistung von", "serviceFrom"],
-        ["Leistung bis", "serviceTo"]
+        ["Leistung bis", "serviceTo"],
+        ["Steuerereignis", "taxEvent"], ["Gutscheinart", "voucherType"],
+        ["Steuerlich erfasstes Brutto", "taxableGross"],
+        ["Bereits versteuerter Gutscheinanteil", "alreadyTaxedGross"],
+        ["Nicht steuerbare Gutscheinausgabe", "nonTaxableIssue"],
+        ["Gutscheinzahlung", "voucherAmount"], ["Zuzahlung", "remainderAmount"],
+        ["Gutscheinverkaufsbeleg", "voucherSaleReceipt"]
       ])
     }),
     positions: Object.freeze({
@@ -51,7 +57,8 @@
         ["Steuersatz", "taxRate"],
         ["Netto", "net"],
         ["Steuer", "tax"],
-        ["Brutto", "gross"]
+        ["Brutto", "gross"], ["Steuerereignis", "taxEvent"],
+        ["Steuerlich erfasstes Brutto", "taxableGross"], ["Bereits versteuerter Gutscheinanteil", "alreadyTaxedGross"]
       ])
     }),
     summary: Object.freeze({
@@ -63,7 +70,7 @@
         ["Anzahl Belege", "receiptCount"],
         ["Netto", "net"],
         ["Steuer", "tax"],
-        ["Brutto", "gross"]
+        ["Brutto", "gross"], ["Summenart", "category"]
       ])
     }),
     vouchers: Object.freeze({
@@ -76,7 +83,7 @@
         ["Restwert", "balance"],
         ["Verkaufsbeleg", "saleReceipt"],
         ["Geschäftsbereich", "businessArea"],
-        ["Kunde", "customer"]
+        ["Kunde", "customer"], ["Gutscheinart", "voucherType"]
       ])
     }),
     voucherHistory: Object.freeze({
@@ -88,7 +95,7 @@
         ["Uhrzeit", "time"],
         ["Betrag", "amount"],
         ["Restwert danach", "balanceAfter"],
-        ["Belegnummer", "receiptNumber"]
+        ["Belegnummer", "receiptNumber"], ["Geschäftsbereich", "businessArea"], ["Steuerereignis", "taxEvent"]
       ])
     }),
     customers: Object.freeze({
@@ -543,7 +550,56 @@
     return leftKey.localeCompare(rightKey, "de");
   }
 
-  function projectReceipts(receipts, range, selectedAreaId, settingsAreaById) {
+  const summaryCategories = Object.freeze({
+    taxable: "Steuerlich erfasste Beträge",
+    issue: "Nicht steuerbare Mehrzweckausgaben",
+    covered: "Bereits versteuerte Einzweckanteile",
+    unknown: "Steuerliche Einordnung ungeklärt"
+  });
+
+  function receiptContext(receipts) {
+    const byId = new Map(receipts.map(receipt => [text(receipt.id), receipt]));
+    const byNumber = new Map(receipts.map(receipt => [JSON.stringify([receipt.companyId, text(receipt.number || receipt.receiptNumber)]), receipt]));
+    const original = receipt => byId.get(text(receipt.references?.originalReceiptId || receipt.referenceId))
+      || byNumber.get(JSON.stringify([receipt.companyId, text(receipt.references?.originalReceiptNumber || receipt.reference)]));
+    const voucherRelated = receipt => {
+      const visited = new Set();
+      for (let current = receipt; current && !visited.has(current); current = original(current)) {
+        visited.add(current);
+        if (current.receiptKind === "voucher-sale" || current.voucherPayment || text(current.voucherReference)) return true;
+      }
+      return false;
+    };
+    return { byId, byNumber, voucherRelated };
+  }
+
+  function receiptTaxContext(receipt, context) {
+    const sale = receipt.voucherSaleTaxSnapshot;
+    const redemption = receipt.voucherRedemptionTaxSnapshot;
+    const unknown = !sale && !redemption && context.voucherRelated(receipt);
+    const voucherType = sale?.treatment || redemption?.treatment;
+    const typeLabel = voucherType === "single-purpose" ? "Einzweckgutschein"
+      : voucherType === "multi-purpose" ? "Mehrzweckgutschein" : unknown ? summaryCategories.unknown : "";
+    const taxableGrossCents = unknown ? null : sale?.taxableAtSale === false ? 0
+      : redemption ? redemption.taxableGrossCents : cents(receipt, "totalCents", "total");
+    const alreadyTaxedCents = redemption?.alreadyTaxedGrossCents || 0;
+    const issueCents = sale?.taxableAtSale === false ? sale.valueCents : 0;
+    return {
+      unknown, taxableGrossCents, alreadyTaxedCents, issueCents,
+      taxEvent: unknown ? summaryCategories.unknown : sale ? `${typeLabel} – ${sale.taxableAtSale ? "Verkauf versteuert" : "Ausgabe nicht steuerbar"}`
+        : redemption ? `${typeLabel} – ${redemption.treatment === "single-purpose" ? "Einlösung; nur Zuzahlung neu versteuert" : "Leistung bei Einlösung versteuert"}` : "Leistung / Korrektur laut Beleg",
+      voucherType: typeLabel,
+      taxableGross: taxableGrossCents === null ? "" : moneyFromCents(taxableGrossCents),
+      alreadyTaxedGross: unknown ? "" : moneyFromCents(alreadyTaxedCents),
+      nonTaxableIssue: unknown ? "" : moneyFromCents(issueCents),
+      voucherAmount: receipt.voucherPayment ? moneyFromCents(cents(receipt.voucherPayment, "amountCents", "amount")) : "",
+      remainderAmount: receipt.remainderPayment ? moneyFromCents(cents(receipt.remainderPayment, "amountCents", "amount")) : "",
+      voucherSaleReceipt: sale ? text(receipt.number || receipt.receiptNumber)
+        : redemption ? text(context.byId.get(redemption.saleReceiptId)?.number || context.byId.get(redemption.saleReceiptId)?.receiptNumber) : ""
+    };
+  }
+
+  function projectReceipts(receipts, range, selectedAreaId, settingsAreaById, context) {
     const selected = receipts
       .filter(receipt => matchesArea(receipt, selectedAreaId) && inRange(receiptDateValue(receipt), range))
       .map(receipt => ({ receipt, timestamp: receiptDateValue(receipt), time: receiptTimeValue(receipt) }))
@@ -569,7 +625,8 @@
       invoiceKind: receipt.invoiceSnapshot?.kind === "invoice" ? "Rechnung"
         : receipt.invoiceSnapshot?.kind === "small-amount" ? "Kleinbetragsrechnung" : "",
       serviceFrom: receipt.invoiceSnapshot?.serviceFrom ? formatDateKey(receipt.invoiceSnapshot.serviceFrom) : "",
-      serviceTo: receipt.invoiceSnapshot?.serviceTo ? formatDateKey(receipt.invoiceSnapshot.serviceTo) : ""
+      serviceTo: receipt.invoiceSnapshot?.serviceTo ? formatDateKey(receipt.invoiceSnapshot.serviceTo) : "",
+      ...receiptTaxContext(receipt, context)
     }));
     const positionRows = selected.flatMap(receipt => {
       const positions = Array.isArray(receipt.positions) ? receipt.positions : Array.isArray(receipt.items) ? receipt.items : [];
@@ -581,10 +638,18 @@
         quantity: quantity(position.quantity),
         unitPrice: moneyFromCents(cents(position, "unitPriceCents", "unitPrice")),
         discount: moneyFromCents(cents(position, "discountCents", "discountTotal")),
-        taxRate: germanDecimal(position.taxRate, 2),
+        taxRate: receipt.voucherSaleTaxSnapshot?.taxableAtSale === false ? "" : germanDecimal(position.taxRate, 2),
         net: moneyFromCents(cents(position, "netCents", "netTotal")),
         tax: moneyFromCents(cents(position, "taxCents", "taxAmount")),
-        gross: moneyFromCents(cents(position, "grossCents", "total"))
+        gross: moneyFromCents(cents(position, "grossCents", "total")),
+        taxEvent: receiptTaxContext(receipt, context).taxEvent,
+        taxableGross: receiptTaxContext(receipt, context).unknown ? ""
+          : moneyFromCents(receipt.voucherSaleTaxSnapshot?.taxableAtSale === false ? 0
+            : receipt.voucherRedemptionTaxSnapshot?.treatment === "single-purpose"
+              ? cents(position, "netCents", "netTotal") + cents(position, "taxCents", "taxAmount") : cents(position, "grossCents", "total")),
+        alreadyTaxedGross: receiptTaxContext(receipt, context).unknown ? ""
+          : moneyFromCents(receipt.voucherRedemptionTaxSnapshot?.treatment === "single-purpose"
+            ? cents(position, "grossCents", "total") - cents(position, "netCents", "netTotal") - cents(position, "taxCents", "taxAmount") : 0)
       }));
     });
     return { selected, rows, positionRows };
@@ -652,7 +717,34 @@
       : [{ rate: null, ...receiptTotals }];
   }
 
-  function createSummaryRows(receipts, settingsAreaById) {
+  function createSummaryRows(receipts, settingsAreaById, context) {
+    const categories = new Map();
+    const add = (category, receipt) => {
+      if (!categories.has(category)) categories.set(category, []);
+      categories.get(category).push(receipt);
+    };
+    receipts.forEach(receipt => {
+      const tax = receiptTaxContext(receipt, context);
+      if (tax.unknown) { add(summaryCategories.unknown, receipt); return; }
+      if (receipt.voucherSaleTaxSnapshot?.taxableAtSale === false) { add(summaryCategories.issue, receipt); return; }
+      if (tax.alreadyTaxedCents > 0) {
+        add(summaryCategories.covered, { ...receipt, netTotalCents: 0, taxTotalCents: 0, totalCents: tax.alreadyTaxedCents });
+        if (tax.taxableGrossCents === 0) return;
+      }
+      add(summaryCategories.taxable, { ...receipt, totalCents: tax.taxableGrossCents });
+    });
+    // No grand total across unlike events: issue, use and revenue are not additive.
+    if (!receipts.length) return Object.freeze(createSummarySection([], settingsAreaById).map(row => Object.freeze({ ...row, category: summaryCategories.taxable })));
+    return Object.freeze(Object.values(summaryCategories).flatMap(category => {
+      const entries = categories.get(category);
+      if (!entries?.length) return [];
+      const nonTax = category === summaryCategories.issue || category === summaryCategories.covered;
+      return createSummarySection(entries, settingsAreaById, nonTax).map(row => Object.freeze({ ...row,
+        ...(nonTax ? { net: "", tax: "" } : {}), category }));
+    }));
+  }
+
+  function createSummarySection(receipts, settingsAreaById, nonTax = false) {
     const areaTotals = new Map();
     const taxTotals = new Map();
     const grand = { receiptIds: new Set(), netCents: 0, taxCents: 0, grossCents: 0 };
@@ -681,7 +773,7 @@
       grand.taxCents += receiptTotals.taxCents;
       grand.grossCents += receiptTotals.grossCents;
 
-      storedTaxGroups(receipt).forEach(group => {
+      (nonTax ? [{ rate: null, ...receiptTotals }] : storedTaxGroups(receipt)).forEach(group => {
         const rateKey = group.rate == null ? "unreported" : `rate:${group.rate}`;
         const key = `${businessAreaId}\u0000${rateKey}`;
         const taxGroup = taxTotals.get(key) || {
@@ -724,7 +816,7 @@
           .forEach(group => rows.push(moneyRow(
             "Steuersatz",
             group.businessArea,
-            group.rate == null ? "Nicht ausgewiesen" : germanDecimal(group.rate, 2),
+            nonTax ? "Nicht anwendbar" : group.rate == null ? "Nicht ausgewiesen" : germanDecimal(group.rate, 2),
             group
           )));
         rows.push(moneyRow("Geschäftsbereich gesamt", area.businessArea, "", area));
@@ -733,7 +825,7 @@
     return Object.freeze(rows);
   }
 
-  function projectVouchers(vouchers, range, selectedAreaId, settingsAreaById) {
+  function projectVouchers(vouchers, range, selectedAreaId, settingsAreaById, context) {
     const areaVouchers = vouchers.filter(voucher => matchesArea(voucher, selectedAreaId));
     const selected = areaVouchers
       .filter(voucher => inRange(voucherDateValue(voucher), range))
@@ -748,26 +840,32 @@
       balance: moneyFromCents(cents(voucher, "currentValueCents", "currentValue")),
       saleReceipt: text(voucher.saleReceipt?.number) || text(voucher.saleReceiptReference),
       businessArea: areaLabel(voucher, settingsAreaById),
-      customer: customerLabel(voucher.customerSnapshot || voucher.customer)
+      customer: customerLabel(voucher.customerSnapshot || voucher.customer),
+      voucherType: context.byId.get(text(voucher.saleReceipt?.id))?.voucherSaleTaxSnapshot?.treatment === "single-purpose"
+        ? "Einzweckgutschein" : context.byId.get(text(voucher.saleReceipt?.id))?.voucherSaleTaxSnapshot?.treatment === "multi-purpose"
+          ? "Mehrzweckgutschein" : summaryCategories.unknown
     }));
-    const historyEntries = areaVouchers.flatMap(voucher => (Array.isArray(voucher.history) ? voucher.history : []).map((history, index) => ({
+    const historyEntries = vouchers.flatMap(voucher => (Array.isArray(voucher.history) ? voucher.history : []).map((history, index) => ({
       voucher,
       history,
+      receipt: context.byId.get(text(history.receiptReference)) || context.byNumber.get(JSON.stringify([voucher.companyId, text(history.receiptNumber)])),
       index,
       timestamp: text(history.date) || text(history.occurredAt),
       time: text(history.time) || text(history.occurredAt)
     })));
     const selectedHistoryEntries = historyEntries
-      .filter(entry => inRange(entry.timestamp, range))
+      .filter(entry => matchesArea(entry.receipt || entry.voucher, selectedAreaId) && inRange(entry.timestamp, range))
       .sort((left, right) => sortByTimestamp(left, right) || left.index - right.index);
-    const historyRows = selectedHistoryEntries.map(({ voucher, history, timestamp, time }) => ({
+    const historyRows = selectedHistoryEntries.map(({ voucher, history, receipt, timestamp, time }) => ({
       code: text(voucher.code),
       event: voucherEventLabel(history.type),
       date: formatDateKey(timestamp) || text(history.date),
       time: formatTime(time),
       amount: moneyFromCents(cents(history, "amountCents", "amount")),
       balanceAfter: moneyFromCents(cents(history, "balanceAfterCents", "balanceAfter")),
-      receiptNumber: text(history.receiptNumber) || text(history.receiptReference)
+      receiptNumber: text(history.receiptNumber) || text(history.receiptReference),
+      businessArea: areaLabel(receipt || voucher, settingsAreaById),
+      taxEvent: receipt ? receiptTaxContext(receipt, context).taxEvent : summaryCategories.unknown
     }));
     return { selected, rows, selectedHistoryEntries, historyRows };
   }
@@ -828,6 +926,9 @@
     const normalized = normalizeOptions(options);
     const settings = snapshot.stores.settings;
     const profile = activeCompanyProfile(settings);
+    const companyReceipts = snapshot.stores.receipts.receipts.filter(receipt => text(receipt.companyId) === text(profile.id));
+    const companyVouchers = snapshot.stores.vouchers.vouchers.filter(voucher => text(voucher.companyId) === text(profile.id));
+    const context = receiptContext(companyReceipts);
     const settingsAreaById = new Map(settings.businessAreas
       .filter(area => text(area.companyId) === text(profile.id))
       .map(area => [text(area.id), area]));
@@ -835,16 +936,16 @@
       throw new ExportError("INVALID_BUSINESS_AREA", "Der ausgewählte Geschäftsbereich ist im Snapshot nicht vorhanden.");
     }
     const receipts = projectReceipts(
-      snapshot.stores.receipts.receipts.filter(receipt => text(receipt.companyId) === text(profile.id)),
+      companyReceipts,
       normalized.range,
       normalized.businessAreaId,
-      settingsAreaById
+      settingsAreaById, context
     );
     const vouchers = projectVouchers(
-      snapshot.stores.vouchers.vouchers.filter(voucher => text(voucher.companyId) === text(profile.id)),
+      companyVouchers,
       normalized.range,
       normalized.businessAreaId,
-      settingsAreaById
+      settingsAreaById, context
     );
     const customerRows = normalized.includeCustomers
       ? projectCustomers(snapshot.stores.customers.customers, receipts.selected, vouchers.selected, vouchers.selectedHistoryEntries)
@@ -875,14 +976,15 @@
       includeCustomers: normalized.includeCustomers,
       receipts: Object.freeze(receipts.rows.map(row => Object.freeze(row))),
       receiptPositions: Object.freeze(receipts.positionRows.map(row => Object.freeze(row))),
-      summary: createSummaryRows(receipts.selected, settingsAreaById),
+      summary: createSummaryRows(receipts.selected, settingsAreaById, context),
       vouchers: Object.freeze(vouchers.rows.map(row => Object.freeze(row))),
       voucherHistory: Object.freeze(vouchers.historyRows.map(row => Object.freeze(row))),
       customers: Object.freeze(customerRows.map(row => Object.freeze(row)))
     };
     Object.defineProperties(projection, {
       receiptRecords: { value: Object.freeze([...receipts.selected]), enumerable: false },
-      voucherRecords: { value: Object.freeze([...vouchers.selected]), enumerable: false }
+      voucherRecords: { value: Object.freeze(companyVouchers.filter(voucher => vouchers.selected.includes(voucher)
+        || receipts.selected.some(receipt => text(receipt.voucherReference) === text(voucher.reference)))), enumerable: false }
     });
     return Object.freeze(projection);
   }
@@ -970,6 +1072,12 @@
       `Datumsformat: ${constants.dateFormat}`,
       `Uhrzeitformat: ${constants.timeFormat}`,
       "CSV-Format: UTF-8 mit BOM, Semikolon als Trennzeichen, deutsche Dezimaldarstellung.",
+      "COMPLIANCE-004F: Übersicht.csv trennt Summenarten; Gesamtsummen verschiedener Summenarten nicht addieren.",
+      "Steuerlich erfasste Beträge: gespeicherte normale Belege/Korrekturen, Einzweckverkäufe, Mehrzweckeinlösungen und Einzweck-Zuzahlungen.",
+      "Nicht steuerbare Mehrzweckausgaben und bereits versteuerte Einzweckanteile stehen separat; leere Steuerfelder bedeuten nicht 0 %.",
+      "Steuerliche Einordnung ungeklärt: historische Gutscheinvorgänge unverändert und separat, nicht in den eindeutig zugeordneten steuerlichen Summen.",
+      "Belege.csv/Belegpositionen.csv behalten gespeicherte Beträge. Bei Einzweckeinlösung enthält Brutto den bereits versteuerten Anteil; Netto und Steuer betreffen nur die Zuzahlung.",
+      "Historische Beträge sind keine nachträgliche Steuerfreigabe. Gutscheine.csv enthält Ausstellungen im Zeitraum; Historie und Belege verwenden ihr jeweiliges Ereignisdatum und den Beleg-Geschäftsbereich.",
       projection.includeCustomers
         ? "Kunden.csv enthält ausschließlich Kundinnen und Kunden, die den gefilterten Belegen oder Gutscheinen zugeordnet sind."
         : "Kunden.csv: nicht enthalten.",

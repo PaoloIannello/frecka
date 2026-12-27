@@ -431,7 +431,15 @@
       reference: id,
       number,
       filename: `FRECKA-Beleg-${safeFilenamePart(number)}.pdf`,
-      kind,
+      kind: saleTax ? { ...kind, label: saleTax.taxableAtSale ? "Einzweckgutschein – Verkauf" : "Mehrzweckgutschein – Ausgabe",
+        title: saleTax.taxableAtSale ? kind.title : "Ausgabebeleg" }
+        : redemptionTax ? { ...kind, label: redemptionTax.treatment === "single-purpose" ? "Einzweckgutschein – Einlösung" : "Mehrzweckgutschein – Einlösung" } : kind,
+      taxPresentation: saleTax || redemptionTax ? {
+        showTaxes: saleTax?.taxableAtSale === true || Boolean(redemptionTax),
+        netLabel: redemptionTax?.treatment === "single-purpose" ? "Netto der Zuzahlung" : "Netto",
+        totalLabel: redemptionTax?.treatment === "single-purpose" ? "Leistungswert gesamt" : saleTax ? "Gesamtbetrag" : "Gesamt brutto",
+        groupNetLabel: redemptionTax?.treatment === "single-purpose" ? "Netto Zuzahlung zu" : "Netto zu"
+      } : null,
       status: receiptStatus(receipt),
       paymentStatus: receipt.paymentStatus === "open" ? "open" : "paid",
       paymentStatusLabel: receipt.paymentStatus === "open" ? "Offen" : "Bezahlt",
@@ -683,7 +691,7 @@
     if (model.invoiceKind) height += 16;
     if (model.invoiceKind === "invoice") height += model.taxes.length * 13;
     height += 65;
-    if (model.taxes.length && model.kind.code !== "voucher-sale") height += 28 + model.taxes.length * 13;
+    if (model.taxes.length && (model.kind.code !== "voucher-sale" || model.taxPresentation?.showTaxes)) height += 28 + model.taxes.length * 13;
     if (model.voucherPayment) height += 24;
     if (model.remainderPayment) height += 18;
     if (model.correctionReference) height += 18;
@@ -844,7 +852,7 @@
     if (model.linkedVoucher?.code) line("Verknüpfter Gutschein", model.linkedVoucher.code, { size: 7.5 });
     if (model.correctionReference) line("Bezug", model.correctionReference, { size: 7.5 });
 
-    if (model.kind.code !== "voucher-sale" && model.taxes.length) {
+    if ((model.kind.code !== "voucher-sale" || model.taxPresentation?.showTaxes) && model.taxes.length) {
       y -= 2;
       drawRule(page, margin, right, y, colors.line);
       y -= 15;
@@ -852,17 +860,17 @@
         line("Zwischensumme", formatMoney(model.totals.subtotalCents));
         line("Rabatt gesamt", `-${formatMoney(model.totals.discountCents)}`);
       }
-      line("Netto", formatMoney(model.totals.netCents));
+      line(model.taxPresentation?.netLabel || "Netto", formatMoney(model.totals.netCents));
       model.taxes.forEach(group => {
         const rate = new Intl.NumberFormat("de-DE").format(group.rate);
-        if (model.invoiceKind === "invoice") line(`Netto zu ${rate} %`, formatMoney(group.netCents));
+        if (model.invoiceKind === "invoice") line(`${model.taxPresentation?.groupNetLabel || "Netto zu"} ${rate} %`, formatMoney(group.netCents));
         line(`MwSt. ${rate} %`, formatMoney(group.taxCents));
       });
     }
     y -= 2;
     ensure(35);
     page.drawRectangle({ x: margin, y: y - 22, width: contentWidth, height: 29, color: colors.soft });
-    drawText(page, fonts.bold, model.kind.code === "voucher-sale" ? "Gesamtbetrag" : "Gesamt brutto", { x: margin + 7, y: y - 11, size: 9.5, color: colors.ink });
+    drawText(page, fonts.bold, model.taxPresentation?.totalLabel || (model.kind.code === "voucher-sale" ? "Gesamtbetrag" : "Gesamt brutto"), { x: margin + 7, y: y - 11, size: 9.5, color: colors.ink });
     drawRight(page, fonts.bold, formatMoney(model.totals.grossCents), 11, right - 7, y - 12, colors.ink);
     y -= 36;
     paragraph(model.texts.thankYou, { center: true, size: 8, gap: 10 });

@@ -135,6 +135,15 @@ Lokaler Zwischenstand, nicht veröffentlicht. Dieser Block ersetzt die Einlösun
 
 Grundlage: [§ 3 Abs. 14–15 UStG](https://www.gesetze-im-internet.de/ustg_1980/__3.html) und [Abschnitt 3.17 UStAE](https://ao.bundesfinanzministerium.de/usth/2024/A-Umsatzsteuergesetz/I-Steuergegenstand-und-Geltungsbereich/Paragraf-3/ae-3-17.html), insbesondere Einlösung/Zuzahlung beim Einzweckgutschein und Leistung bei Mehrzweckeinlösung. Keine pauschale rechtliche Freigabe individueller Einlösebedingungen.
 
+## COMPLIANCE-004F – Dokument- und Exporttrennung
+
+Lokaler Folgestand zu 004D/004E. Die Freigabe zur unveränderten separaten Darstellung historischer Gutscheinvorgänge ist ausdrücklich erteilt. Die [Exportdokumentation](export.md#compliance-004f--dokument--und-exporttrennung) definiert die zusätzlichen CSV-Spalten und getrennten Summenarten verbindlich.
+
+- Steuerlich erfasste Beträge, nicht steuerbare Mehrzweckausgaben, bereits versteuerte Einzweckanteile und historisch ungeklärte Gutscheinvorgänge werden nicht mehr in einer vermischten Gesamtsumme ausgewiesen. Nur vorhandene Steuer-/Betragssnapshots werden projiziert; historische Vorgänge erhalten keine erfundene Einzweck-/Mehrzweck-Einordnung. Eindeutig auf Gutscheinbelege bezogene historische Korrekturen bleiben ebenfalls ungeklärt.
+- Neue Verkaufs-/Einlösungsdokumente unterscheiden Art und Steuerereignis. Einzweck-Verkaufssteuer ist sichtbar, Mehrzweckausgabe ist kein Nullsatz, Einzweckeinlösung trennt `Leistungswert gesamt` und `Netto der Zuzahlung`. Alte Beleginhalte werden nicht umgeschrieben. Öffentliche Payload-/Datenschutzgrenzen bleiben unverändert; lange Hinweise unterliegen weiterhin den vorhandenen Linkgrößengrenzen.
+- Filter gelten zum jeweiligen Ereignis und Beleg-Geschäftsbereich; ein benötigter historischer Gutschein-Kontext darf außerhalb des CSV-Ausstellungsfilters liegen, ohne zusätzliche Belegzeilen oder PDFs zu erzeugen. Eigene CSV, Steuerberater-CSV, Übersicht und ZIP verwenden dieselbe zentrale Snapshotprojektion. Keine neue Sammlung, Speicherung, Bibliothek, Migration oder Änderung der Einlösungs-/Verkaufsberechnung.
+- Dieser Block erledigt die dokumentierte Exporttrennung, nicht die fachliche Aufarbeitung des historischen Bestands, besondere Gutschein-Korrekturen, COMPLIANCE-005/006 oder reale Gerätefreigaben. Keine Gesamt-, Release- oder Produktivfreigabe.
+
 ## COMPLIANCE-003 – erster Implementierungsschritt
 
 Stand: 29. November 2026; lokal vorbereitet, nicht veröffentlicht. Dieser Schritt schließt COMPLIANCE-003 noch nicht ab und erteilt keine Rechnungs-/Produktivfreigabe.

@@ -3113,7 +3113,9 @@
         <p>Dieser Beleg und der Gutschein wurden gemeinsam in einem Verkauf erzeugt.</p>
         <button class="button button-primary" type="button" data-open-linked-voucher="${escapeHtml(receipt.voucherReference || "")}">Gutschein öffnen</button>
       </section>
-      <p class="prototype-note">Die steuerliche Behandlung des Gutscheinverkaufs ist in diesem UX-Prototyp ausdrücklich noch nicht festgelegt.</p>` : ""}
+      <p class="prototype-note">${receipt.voucherSaleTaxSnapshot ? receipt.voucherSaleTaxSnapshot.taxableAtSale
+        ? "Einzweckgutschein: beim Verkauf versteuert." : "Mehrzweckgutschein: Ausgabe nicht umsatzsteuerbar."
+        : "Historischer Gutscheinverkauf: Steuerliche Einordnung ungeklärt. Gespeicherte Beträge bleiben unverändert."}</p>` : ""}
 
       <section class="receipt-detail-card">
         <div class="receipt-section-title"><h2>Positionen</h2><span>${receipt.items.length}</span></div>

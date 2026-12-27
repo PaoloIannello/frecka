@@ -6392,6 +6392,123 @@
           assertThrows(() => qrApi.parseAppLink("#/voucher/", "https://app.example.invalid/frecka/"), "QR_REFERENCE_INVALID", "Unvollständiger Gutscheinlink");
         }
       },
+      {
+        name: "COMPLIANCE-004F: Ausgabe, Umsatz und bereits versteuerte Anteile bleiben über Monats-/Bereichsfilter und ZIP getrennt",
+        run: async () => {
+          const client = context.makeClient("voucher-export-separation");
+          const initial = completeTenantSnapshotFixture(client.tenantId);
+          await client.restoreTenantSnapshot(initial);
+          const records = [];
+          for (const treatment of ["single-purpose", "multi-purpose"]) {
+            let snapshot = await client.exportTenantSnapshot();
+            const settings = api.setCompanyVoucherSettings(snapshot.stores.settings, snapshot.stores.settings.activeCompanyId, {
+              formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? 19 : null,
+              businessAreaIds: ["hair", "coaching"], redemptionTerms: "Bestätigtes Angebot", confirmedAt: "2031-01-01T10:00:00.000Z"
+            });
+            await client.writeSettings(settings);
+            const voucher = voucherDraftFixture(`export-${treatment}`, { code: `FRKA-F001-${treatment === "single-purpose" ? "SING" : "MULT"}`,
+              createdAt: "2031-01-05T12:00:00.000Z", soldAt: "05.01.2031",
+              history: [{ type: "sold", occurredAt: "2031-01-05T12:00:00.000Z", date: "05.01.2031", amount: 100, balanceAfter: 100 }]
+            });
+            const saleDraft = voucherSaleReceiptFixture(voucher); saleDraft.date = "05.01.2031";
+            const sale = await client.commitVoucherSale(saleDraft, voucher, settings, snapshot.stores.receipts, snapshot.stores.vouchers);
+            const draft = voucherRedemptionDraftFixture(`export-redemption-${treatment}`, 13000);
+            draft.completedAt = draft.createdAt = "2031-02-06T12:00:00.000Z"; draft.date = "06.02.2031";
+            draft.invoiceSnapshot = { ...draft.invoiceSnapshot, serviceFrom: "2031-02-06", serviceTo: "2031-02-06", issuedOn: "2031-02-06" };
+            if (treatment === "multi-purpose") { draft.businessAreaId = "coaching"; draft.businessAreaSnapshot = { id: "coaching", label: "Coaching" }; }
+            const redeemed = await client.commitVoucherRedemption(draft, { voucherReference: voucher.reference, amountCents: 10000,
+              occurredAt: "2031-02-06T12:00:00.000Z", date: "06.02.2031", time: "13:00" }, sale.settingsRecord, sale.receiptsRecord, sale.vouchersRecord);
+            records.push({ sale, redeemed });
+          }
+          const snapshot = await client.exportTenantSnapshot(); const before = clone(snapshot);
+          const options = { exportType: "tax-advisor", periodType: "custom", dateFrom: "2031-01-01", dateTo: "2031-02-28", generatedAt: "2031-03-01T12:00:00.000Z" };
+          const projection = exportApi.createExportProjection(snapshot, options);
+          const totals = category => projection.summary.find(row => row.rowType === "Gesamtsumme" && row.category === category);
+          assertEqual(totals("Steuerlich erfasste Beträge").gross, "260,00", "Ausgabe oder bereits versteuerter Anteil doppelt summiert");
+          assertEqual(totals("Steuerlich erfasste Beträge").tax, "41,52", "Verkaufs-/Einlösungssteuer falsch zusammengeführt");
+          assertEqual(totals("Nicht steuerbare Mehrzweckausgaben").gross, "100,00", "Mehrzweckausgabe verloren");
+          assertEqual(totals("Nicht steuerbare Mehrzweckausgaben").tax, "", "Mehrzweckausgabe als Nullsatz dargestellt");
+          assertEqual(totals("Bereits versteuerte Einzweckanteile").gross, "100,00", "Einzweckanteil verloren");
+          assert(!totals("Steuerliche Einordnung ungeklärt"), "Aktuelle Snapshots als historisch ungeklärt ausgewiesen");
+          const feb = exportApi.createExportProjection(snapshot, { ...options, dateFrom: "2031-02-01" });
+          assertEqual(feb.vouchers.length, 0, "Frühere Ausstellungen in Februar-Datei übernommen");
+          assertEqual(feb.voucherHistory.length, 2, "Einlösungen ohne Ausstellung im Monat verloren");
+          assertEqual(feb.summary.find(r => r.category === "Steuerlich erfasste Beträge" && r.rowType === "Gesamtsumme").gross, "160,00", "Februar enthält Verkaufsumsatz");
+          assertEqual(feb.voucherRecords.length, 2, "Historischer Dokumentkontext durch Zeitraumfilter verloren");
+          const coaching = exportApi.createExportProjection(snapshot, { ...options, dateFrom: "2031-02-01", businessAreaId: "coaching" });
+          assertEqual(coaching.receipts.length, 1, "Bereichsfilter mischt Belege");
+          assertEqual(coaching.voucherHistory.length, 1, "Historie wurde nach Ausstellungs- statt Einlösebereich gefiltert");
+          assert(coaching.voucherHistory[0].taxEvent.includes("Leistung bei Einlösung"), "Historie ohne Ereigniskontext");
+          const sp = records[0], mp = records[1];
+          const row = projection.receipts.find(r => r.receiptNumber === sp.redeemed.receipt.number);
+          assertEqual(row.gross, "130,00", "Gespeicherter Leistungswert überschrieben");
+          assertEqual(row.taxableGross, "30,00", "Zuzahlung nicht getrennt");
+          assertEqual(row.alreadyTaxedGross, "100,00", "Versteuerten Anteil nicht getrennt");
+          assertEqual(row.voucherSaleReceipt, sp.sale.receipt.number, "Verkaufsreferenz verloren");
+          const mpPosition = projection.receiptPositions.find(r => r.receiptNumber === mp.sale.receipt.number);
+          assertEqual(mpPosition.taxRate, "", "Mehrzweckausgabe als 0-Prozent-Umsatz");
+          const spPosition = projection.receiptPositions.find(r => r.receiptNumber === sp.redeemed.receipt.number);
+          assertEqual(spPosition.taxableGross, "30,00", "Positionswert nicht getrennt");
+          for (const { sale, redeemed } of records) {
+            const saleModel = documentApi.createReceiptDocumentModel(sale.receipt, { ...documentOptions(), linkedVoucher: sale.voucher });
+            const redemptionModel = documentApi.createReceiptDocumentModel(redeemed.receipt, documentOptions());
+            assert(saleModel.kind.label.includes(sale.receipt.voucherSaleTaxSnapshot.taxableAtSale ? "Einzweck" : "Mehrzweck"), "Dokumentart nicht getrennt");
+            const salePdf = visiblePdfText(await PDFLib.PDFDocument.load(await documentApi.createPdfBytes(saleModel)));
+            assert(salePdf.includes(sale.receipt.voucherSaleTaxSnapshot.taxableAtSale ? "MwSt." : "nicht umsatzsteuerbar"), "Verkaufsdokument ohne Steuertrennung");
+            for (const model of [saleModel, redemptionModel]) {
+              const bundle = await publicDocumentApi.createPublicBundle(model, { qrService: qrApi, baseUrl: "https://app.example.invalid/frecka/" });
+              const publicModel = (await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi })).model;
+              assertEqual(publicModel.totals.taxCents, model.totals.taxCents, "Öffentlicher Link verändert Steuer");
+              assertEqual(publicModel.issuer.taxNumber, "", "Interne Steuerkennung in öffentlichem Link");
+              for (const width of [320, 390]) {
+                const frame = document.createElement("iframe");
+                frame.style.cssText = `position:fixed;left:-2000px;top:0;width:${width}px;height:807px;border:0`;
+                try {
+                  const loaded = new Promise((resolve, reject) => { frame.onload = resolve; frame.onerror = reject; });
+                  frame.srcdoc = `<link rel="stylesheet" href="${new URL('../styles.css', location.href).href}"><main>${documentViewApi.renderReceipt(model)}</main>`;
+                  document.body.append(frame); await loaded;
+                  assert(frame.contentDocument.documentElement.scrollWidth <= width, `Dokument läuft bei ${width} px horizontal über`);
+                } finally { frame.remove(); }
+              }
+            }
+            if (redeemed.receipt.voucherRedemptionTaxSnapshot.treatment === "single-purpose") {
+              const pdf = visiblePdfText(await PDFLib.PDFDocument.load(await documentApi.createPdfBytes(redemptionModel)));
+              assert(pdf.includes("Netto der Zuzahlung") && pdf.includes("Leistungswert gesamt"), "Einlöse-PDF vermischt Leistungswert und neue Steuer");
+              assert(documentViewApi.renderReceipt(redemptionModel).includes("Netto der Zuzahlung"), "Lokale Ansicht verliert Steuertrennung");
+            }
+          }
+          const packaged = await exportPackageApi.createTaxAdvisorPackage(snapshot, options);
+          const zip = await JSZip.loadAsync(await packaged.packageFile.content.arrayBuffer(), { checkCRC32: true });
+          const paths = Object.keys(zip.files);
+          assertEqual(paths.filter(path => path.endsWith(".pdf")).length, 4, "ZIP verliert Belegdokumente");
+          assert(!paths.some(path => path.endsWith("Kunden.csv")), "Kundenstammdaten im Steuerberaterpaket");
+          assert((await zip.file(paths.find(path => path.endsWith("Übersicht.csv"))).async("string")).includes("Nicht steuerbare Mehrzweckausgaben"), "ZIP verwendet andere Summenprojektion");
+          const own = exportApi.createExportFiles(snapshot, { ...options, exportType: "own-data" });
+          assertDeepEqual(own.projection.receipts, projection.receipts, "Eigene CSV hat andere fachliche Trennung");
+          assertDeepEqual(snapshot, before, "Export verändert Snapshot");
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Export verändert persistierte Daten");
+        }
+      },
+      {
+        name: "COMPLIANCE-004F: historische Gutscheinverkäufe, Einlösungen und referenzierte Korrekturen bleiben separat ungeklärt",
+        run: async () => {
+          const snapshot = completeExportSnapshotFixture("legacy-voucher-export");
+          const sale = snapshot.stores.receipts.receipts.find(r => r.id === "receipt-voucher-january");
+          const correction = snapshot.stores.receipts.receipts.find(r => r.type === "credit");
+          correction.references = { ...correction.references, originalReceiptId: sale.id, originalReceiptNumber: sale.number };
+          const before = clone(snapshot);
+          const projection = exportApi.createExportProjection(snapshot, { periodType: "custom", dateFrom: "2030-01-01", dateTo: "2030-01-31" });
+          assertEqual(projection.receipts.find(r => r.receiptNumber === correction.number).taxEvent, "Steuerliche Einordnung ungeklärt", "Historische Gutscheinkorrektur wird als bestätigter Umsatz summiert");
+          const legacy = projection.summary.find(r => r.category === "Steuerliche Einordnung ungeklärt" && r.rowType === "Gesamtsumme");
+          assertEqual(legacy.receiptCount, 3, "Historische Belege aus Übersicht entfernt");
+          const saleRow = projection.receipts.find(r => r.receiptNumber === sale.number);
+          assertEqual(saleRow.gross, "100,00", "Historischer Betrag verändert");
+          assertEqual(saleRow.taxableGross, "", "Historische Steuerklasse erfunden");
+          const files = exportApi.createExportFiles(projection).files;
+          assert(files.find(f => f.name === "Export-Info.txt").content.includes("historische Gutscheinvorgänge unverändert und separat"), "Altbestandsgrenze nicht erklärt");
+          assertDeepEqual(snapshot, before, "Historischer Snapshot verändert");
+        }
+      },
       ...["single-purpose", "multi-purpose"].map(treatment => ({
         name: `COMPLIANCE-004E: normaler Belegabschluss weist ${treatment}-Gutscheinzahlung ohne atomare Einlösung ab`,
         run: async () => {
@@ -11542,15 +11659,16 @@
             dateTo: "2030-01-31",
             businessAreaId: "all"
           });
-          assertDeepEqual(projection.summary, [
-            { rowType: "Steuersatz", businessArea: "Snapshot Studio", taxRate: "0,00", receiptCount: 1, net: "100,00", tax: "0,00", gross: "100,00" },
+          assertDeepEqual(projection.summary.filter(row => row.category === "Steuerlich erfasste Beträge").map(({ category, ...row }) => row), [
             { rowType: "Steuersatz", businessArea: "Snapshot Studio", taxRate: "19,00", receiptCount: 3, net: "54,98", tax: "10,45", gross: "65,43" },
-            { rowType: "Geschäftsbereich gesamt", businessArea: "Snapshot Studio", taxRate: "", receiptCount: 4, net: "54,98", tax: "10,45", gross: "165,43" },
-            { rowType: "Steuersatz", businessArea: "Test-Coaching", taxRate: "0,00", receiptCount: 1, net: "100,00", tax: "0,00", gross: "100,00" },
+            { rowType: "Geschäftsbereich gesamt", businessArea: "Snapshot Studio", taxRate: "", receiptCount: 3, net: "54,98", tax: "10,45", gross: "65,43" },
             { rowType: "Steuersatz", businessArea: "Test-Coaching", taxRate: "19,00", receiptCount: 1, net: "-8,40", tax: "-1,60", gross: "-10,00" },
-            { rowType: "Geschäftsbereich gesamt", businessArea: "Test-Coaching", taxRate: "", receiptCount: 2, net: "-8,40", tax: "-1,60", gross: "90,00" },
-            { rowType: "Gesamtsumme", businessArea: "Alle Geschäftsbereiche", taxRate: "", receiptCount: 6, net: "46,58", tax: "8,85", gross: "255,43" }
+            { rowType: "Geschäftsbereich gesamt", businessArea: "Test-Coaching", taxRate: "", receiptCount: 1, net: "-8,40", tax: "-1,60", gross: "-10,00" },
+            { rowType: "Gesamtsumme", businessArea: "Alle Geschäftsbereiche", taxRate: "", receiptCount: 4, net: "46,58", tax: "8,85", gross: "55,43" }
           ], "Übersicht enthält falsche Bereichs-, Steuersatz- oder Gesamtsummen");
+          const legacy = projection.summary.find(row => row.category === "Steuerliche Einordnung ungeklärt" && row.rowType === "Gesamtsumme");
+          assertEqual(legacy.gross, "200,00", "Historische Gutscheinverkäufe nicht separat erhalten");
+          assertEqual(legacy.receiptCount, 2, "Historische Belege verloren");
           const summaryFile = exportApi.createSummaryFile(projection);
           assertEqual(summaryFile.name, "Übersicht.csv", "Übersichtsdatei besitzt einen falschen Namen");
           assert(summaryFile.content.startsWith("\uFEFF\"Zeilenart\";\"Geschäftsbereich\";\"Steuersatz\""), "Übersicht verwendet nicht dieselben sicheren CSV-Regeln");
