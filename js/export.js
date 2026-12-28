@@ -493,6 +493,7 @@
   }
 
   function receiptTypeLabel(receipt) {
+    if (receipt.correctionSnapshot && (receipt.receiptType === "credit" || receipt.type === "credit")) return receipt.correctionSnapshot.kind === "partial" ? "Teilkorrektur" : "Rechnungskorrektur";
     if (receipt.receiptKind === "voucher-sale") return "Gutscheinverkauf";
     if (receipt.receiptType === "cancellation" || receipt.type === "cancellation") return "Stornobeleg";
     if (receipt.receiptType === "credit" || receipt.type === "credit") return "Gutschrift";
@@ -504,6 +505,7 @@
   }
 
   function paymentStatusLabel(receipt) {
+    if (receipt.correctionSnapshot) return receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst" : "Forderung gemindert";
     return receipt.paymentStatus === "open" ? "Offen" : "Bezahlt";
   }
 
@@ -519,6 +521,7 @@
   }
 
   function creditLabel(receipt) {
+    if (receipt.correctionSnapshot && (receipt.receiptType === "credit" || receipt.type === "credit")) return receiptTypeLabel(receipt);
     if (receipt.receiptType === "credit" || receipt.type === "credit") return "Gutschrift";
     if (receipt.status === "credited") return "Vollständig";
     if (receipt.status === "partially-credited") return "Teilweise";

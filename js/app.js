@@ -103,6 +103,7 @@
     receiptCounter: 0,
     creditMode: "full",
     creditAmount: "",
+    creditPosition: 1,
     creditText: "Korrektur / Kulanz",
     finishedReceipt: null,
     successNotice: "",
@@ -2625,6 +2626,7 @@
   }
 
   function customerHistoryStatus(receipt) {
+    if (receipt.correctionSnapshot) return { label: receiptKindLabel(receipt), className: receipt.type === "cancellation" ? "is-cancelled" : "is-credit" };
     if (receipt.type === "credit") return { label: "Gutschrift", className: "is-credit" };
     if (receipt.type === "cancellation") return { label: "Stornobeleg", className: "is-cancelled" };
     if (receipt.status === "cancelled") return { label: "Storniert", className: "is-cancelled" };
@@ -2895,6 +2897,7 @@
   }
 
   function receiptStatusLabel(receipt) {
+    if (receipt.correctionSnapshot) return receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst" : "Forderung gemindert";
     if (receipt.status === "cancelled") return "Storniert";
     if (receipt.status === "credited") return "Gutgeschrieben";
     if (receipt.status === "partially-credited") return "Teilgutschrift";
@@ -2941,6 +2944,7 @@
   }
 
   function receiptKindLabel(receipt) {
+    if (receipt.correctionSnapshot && receipt.type === "credit") return receipt.correctionSnapshot.kind === "partial" ? "Teilkorrektur" : "Rechnungskorrektur";
     if (receipt.receiptKind === "voucher-sale") return "Gutscheinverkauf";
     if (receipt.type === "credit") return "Gutschrift";
     if (receipt.type === "cancellation") return "Stornobeleg";
@@ -2956,7 +2960,7 @@
         if (state.receiptFilter === "completed") return receipt.type !== "credit" && receipt.status !== "cancelled" && receipt.paymentStatus !== "open";
         if (state.receiptFilter === "cancelled") return receipt.status === "cancelled";
         if (state.receiptFilter === "credits") return receipt.type === "credit";
-        if (state.receiptFilter === "open") return receipt.type === "receipt" && receipt.paymentStatus === "open" && receipt.status !== "cancelled";
+        if (state.receiptFilter === "open") return persistence.receiptOutstandingCents(receipt, data.receipts) > 0;
         return true;
       })
       .filter(receipt => {
@@ -2984,7 +2988,8 @@
         || companyDisplayName(receipt.companySnapshot || receipt.contextSnapshot?.company)
       )}</span>` : "";
     const receipts = visibleReceipts();
-    const total = receipts.reduce((sum, receipt) => sum + Number(receipt.total || 0), 0);
+    const total = receipts.reduce((sum, receipt) => sum + (state.receiptFilter === "open"
+      ? persistence.receiptOutstandingCents(receipt, data.receipts) / 100 : Number(receipt.total || 0)), 0);
     mainContent.innerHTML = `<section class="receipts-page page-enter">
       <header class="receipt-list-head">
         <p class="eyebrow">Belegverwaltung</p>
@@ -3024,7 +3029,7 @@
         ${receipts.length ? receipts.map(receipt => state.receiptFilter === "open" ? `<article class="open-payment-card">
           <button class="open-payment-card-main" type="button" data-open-receipt="${escapeHtml(receipt.id)}">
             <span>${companyMarker(receipt)}<small>${escapeHtml(receipt.number)} · ${escapeHtml(formatGermanDate(receipt.date || receipt.completedAt || receipt.createdAt))}</small><strong>${escapeHtml(receiptCustomerLabel(receipt))}</strong><em>${escapeHtml(receipt.contextSnapshot?.businessArea?.label || "Geschäftsbereich")}</em>${receipt.internalNote ? `<span>${escapeHtml(receipt.internalNote)}</span>` : ""}</span>
-            <strong>${formatCurrency(receipt.total)}</strong>
+            <strong>${formatCurrency(persistence.receiptOutstandingCents(receipt, data.receipts) / 100)}</strong>
           </button>
           <button class="button button-primary" type="button" data-record-payment="${escapeHtml(receipt.id)}">Zahlung erfassen</button>
         </article>` : `<button class="receipt-admin-card" type="button" data-open-receipt="${escapeHtml(receipt.id)}">
@@ -3074,7 +3079,8 @@
       .reduce((sum, item) => sum + Math.abs(Number(item.total || 0)), 0);
     const remainingCredit = Math.max(0, Number(receipt.total || 0) - relatedCreditsTotal);
     const hasCancellation = receiptCorrections(receipt).some(item => item.type === "cancellation");
-    const canRecordPayment = receipt.type === "receipt" && receipt.paymentStatus === "open" && receipt.status !== "cancelled";
+    const outstandingCents = persistence.receiptOutstandingCents(receipt, data.receipts);
+    const canRecordPayment = outstandingCents > 0;
     const canCorrect = receipt.type === "receipt"
       && receipt.receiptKind !== "voucher-sale"
       && !receipt.voucherPayment
@@ -3099,7 +3105,7 @@
         <div class="receipt-detail-row"><span>Belegart</span><strong>${escapeHtml(receiptKindLabel(receipt))}</strong></div>
         ${receipt.contextSnapshot?.businessArea ? `<div class="receipt-detail-row"><span>Geschäftsbereich</span><strong>${escapeHtml(receipt.contextSnapshot.businessArea.label)}</strong></div>` : ""}
         <div class="receipt-detail-row"><span>Kunde</span><strong>${escapeHtml(receiptCustomerLabel(receipt))}</strong></div>
-        <div class="receipt-detail-row"><span>Zahlungsstatus</span><strong>${receipt.paymentStatus === "open" ? "Offen" : "Bezahlt"}</strong></div>
+        <div class="receipt-detail-row"><span>Zahlungsstatus</span><strong>${receipt.correctionSnapshot ? escapeHtml(receiptStatusLabel(receipt)) : receipt.paymentStatus === "open" ? "Offen" : "Bezahlt"}</strong></div>
         ${receipt.paymentStatus === "open" ? "" : `<div class="receipt-detail-row"><span>Zahlungsart</span><strong>${escapeHtml(receiptPaymentMethodLabel(receipt))}</strong></div>`}
         ${receipt.voucherPayment ? `<div class="receipt-detail-row"><span>Bezahlt mit Gutschein</span><strong>${formatCurrency(receipt.voucherPayment.amount)}</strong></div><div class="receipt-detail-row"><span>Gutscheincode</span><strong>${escapeHtml(receipt.voucherPayment.code)}</strong></div>` : ""}
         ${receipt.remainderPayment ? `<div class="receipt-detail-row"><span>Restzahlung · ${escapeHtml(receipt.remainderPayment.method)}</span><strong>${formatCurrency(receipt.remainderPayment.amount)}</strong></div>` : ""}
@@ -3141,7 +3147,8 @@
         ${(receipt.activity || []).map(entry => `<div><span>${escapeHtml(entry.label)}${entry.detail ? `<em>${escapeHtml(entry.detail)}</em>` : ""}</span><small>${escapeHtml(formatStoredDateTime(entry.date, entry.occurredAt))}</small></div>`).join("")}
       </section>
 
-      ${canRecordPayment ? `<section class="receipt-open-payment-action"><div><strong>Zahlung ist noch offen</strong><p>Erfasse die tatsächliche Zahlungsart, sobald der vollständige Betrag bezahlt wurde.</p></div><button class="button button-primary" type="button" data-record-payment="${escapeHtml(receipt.id)}">Zahlung erfassen</button></section>` : ""}
+      ${canRecordPayment ? `<section class="receipt-open-payment-action"><div><strong>Noch offen: ${formatCurrency(outstandingCents / 100)}</strong><p>Erfasse die tatsächliche Zahlungsart, sobald die verbleibende Forderung bezahlt wurde.</p></div><button class="button button-primary" type="button" data-record-payment="${escapeHtml(receipt.id)}">Zahlung erfassen</button></section>` : ""}
+      ${receipt.correctionSnapshot ? `<p>${receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst. Diese Rechnungskorrektur bestätigt keine Auszahlung." : "Die offene Forderung wurde gemindert."}</p>` : ""}
 
       <section class="receipt-detail-card receipt-internal-notes">
         <div class="receipt-section-title"><h2>Interne Notiz</h2></div>
@@ -3159,8 +3166,8 @@
         <p class="eyebrow">Korrekturen</p>
         <h2>Beleg korrigieren</h2>
         <p>Der ursprüngliche Beleg bleibt unverändert und nachvollziehbar.${receipt.status === "partially-credited" ? ` Noch gutschreibbar: ${formatCurrency(remainingCredit)}.` : ""}</p>
-        <button class="button button-danger-outline" type="button" data-action="cancel-receipt">Gesamten Beleg stornieren</button>
-        <button class="button button-primary" type="button" data-route="receipt-credit">Gutschrift erstellen</button>
+        ${receiptCorrections(receipt).length ? "" : `<button class="button button-danger-outline" type="button" data-action="cancel-receipt">Gesamten Beleg stornieren</button>`}
+        <button class="button button-primary" type="button" data-route="receipt-credit">Rechnungskorrektur erstellen</button>
       </section>` : ""}
 
       ${state.successNotice ? `<div class="success-notice receipt-action-notice" role="status">${escapeHtml(state.successNotice)}</div>` : ""}
@@ -3171,10 +3178,19 @@
   function renderReceiptCredit() {
     const receipt = receiptById(state.receiptDetailId);
     if (!receipt) { navigate("receipts", false); return; }
-    const alreadyCredited = receiptCorrections(receipt)
-      .filter(item => item.type === "credit")
-      .reduce((sum, item) => sum + Math.abs(Number(item.total || 0)), 0);
-    const maximumCredit = Math.max(0, Number(receipt.total || 0) - alreadyCredited);
+    let available;
+    try {
+      if (receipt.receiptKind === "voucher-sale" || receipt.voucherPayment || receipt.voucherReference) throw new Error("Gutschein-Korrekturen sind noch nicht freigegeben.");
+      available = persistence.receiptCorrectionAvailability(receipt, data.receipts);
+    } catch (error) {
+      state.successNotice = error.userMessage || error.message;
+      navigate("receipt-detail", false);
+      return;
+    }
+    const maximumCredit = available.remainingCents / 100;
+    const choices = available.positions.filter(entry => entry.remainingCents > 0);
+    const selected = choices.find(entry => entry.sourcePosition === state.creditPosition) || choices[0];
+    if (selected) state.creditPosition = selected.sourcePosition;
     if (maximumCredit <= 0.009 || receipt.status === "cancelled" || receipt.status === "credited") {
       state.successNotice = "Für diesen Beleg ist keine weitere Gutschrift möglich.";
       navigate("receipt-detail", false);
@@ -3185,32 +3201,39 @@
       <div class="flow-head compact-work-head">
         <button class="button button-back" type="button" data-route="receipt-detail"><span aria-hidden="true">←</span> Zurück</button>
         <p class="eyebrow">Korrektur</p>
-        <h1 class="flow-title">Gutschrift</h1>
+        <h1 class="flow-title">Rechnungskorrektur</h1>
         <p class="page-copy">Zu ${escapeHtml(receipt.number)}</p>
       </div>
 
       <section class="credit-mode-card">
         <button type="button" data-credit-mode="full" class="${state.creditMode === "full" ? "is-active" : ""}">
-          <strong>Gesamten Beleg gutschreiben</strong>
+          <strong>Verbleibenden Rest korrigieren</strong>
           <span>${formatCurrency(maximumCredit)}</span>
         </button>
         <button type="button" data-credit-mode="partial" class="${state.creditMode === "partial" ? "is-active" : ""}">
-          <strong>Teilbetrag gutschreiben</strong>
-          <span>Freien Betrag erfassen</span>
+          <strong>Position teilweise korrigieren</strong>
+          <span>Ursprünglicher Steuersatz bleibt erhalten</span>
         </button>
       </section>
 
       ${state.creditMode === "partial" ? `<form id="creditForm" class="credit-form">
-        <label><span>Grund der Gutschrift</span><input name="creditText" value="${escapeHtml(state.creditText)}" placeholder="Grund der Gutschrift" required></label>
-        <label><span>Gutschriftsbetrag</span><div class="money-input"><input name="creditAmount" type="number" min="0.01" max="${maximumCredit}" step="0.01" inputmode="decimal" value="${escapeHtml(state.creditAmount)}" placeholder="0,00"><strong>€</strong></div></label>
-        <p>Maximal ${formatCurrency(maximumCredit)}. Der Betrag wird als Minusposition ausgegeben.</p>
-        <button class="button button-primary" type="submit">Teilgutschrift erstellen</button>
+        <label><span>Ursprungsposition</span><select name="creditPosition" id="creditPosition">${choices.map(entry => `<option value="${entry.sourcePosition}" ${entry.sourcePosition === state.creditPosition ? "selected" : ""}>${escapeHtml(entry.position.name || entry.position.title)} · ${formatCurrency(entry.remainingCents / 100)}</option>`).join("")}</select></label>
+        <label><span>Grund der Korrektur</span><input name="creditText" maxlength="300" value="${escapeHtml(state.creditText)}" placeholder="Grund der Korrektur" required></label>
+        <label><span>Korrekturbetrag</span><div class="money-input"><input name="creditAmount" type="number" min="0.01" max="${(selected?.remainingCents || 0) / 100}" step="0.01" inputmode="decimal" value="${escapeHtml(state.creditAmount)}" placeholder="0,00" required><strong>€</strong></div></label>
+        <p>Maximal ${formatCurrency((selected?.remainingCents || 0) / 100)} für diese Position.</p>
+        <button class="button button-primary" type="submit">Teilkorrektur erstellen</button>
       </form>` : `<section class="credit-full-summary">
-        <p>Alle Positionen des ursprünglichen Belegs werden negativ übernommen.</p>
+        <p>Nur die noch nicht korrigierten Positionswerte werden mit ihren ursprünglichen Steuerbeträgen übernommen. Eine Rückzahlung wird dadurch nicht erfasst.</p>
         <strong>−${formatCurrency(proposed)}</strong>
-        <button class="button button-primary" type="button" data-action="create-full-credit">Gesamtgutschrift erstellen</button>
+        <button class="button button-primary" type="button" data-action="create-full-credit">Rest korrigieren</button>
       </section>`}
     </section>`;
+    document.getElementById("creditPosition")?.addEventListener("change", event => {
+      state.creditPosition = Number(event.target.value);
+      state.creditText = document.querySelector('[name="creditText"]')?.value || "";
+      state.creditAmount = "";
+      renderReceiptCredit();
+    });
   }
 
   async function createCredit(receipt, amount, text, isFull) {
@@ -3218,24 +3241,6 @@
     const now = new Date();
     const receiptDate = new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }).format(now);
     const receiptTime = new Intl.DateTimeFormat("de-DE", { timeStyle: "short" }).format(now);
-    const items = isFull
-      ? receipt.items.map(item => ({
-        ...item,
-        unitPriceCents: -Math.abs(Number(item.unitPriceCents ?? Math.round(Number(item.unitPrice || 0) * 100))),
-        originalUnitPriceCents: -Math.abs(Number(item.originalUnitPriceCents ?? Math.round(Number(item.originalUnitPrice || item.unitPrice || 0) * 100))),
-        totalCents: -Math.abs(Number(item.totalCents ?? Math.round(Number(item.total || 0) * 100))),
-        originalTotalCents: -Math.abs(Number(item.originalTotalCents ?? Math.round(Number(item.originalTotal || item.total || 0) * 100))),
-        netCents: -Math.abs(Number(item.netCents ?? Math.round(Number(item.netTotal || 0) * 100))),
-        taxCents: -Math.abs(Number(item.taxCents ?? Math.round(Number(item.taxAmount || 0) * 100))),
-        grossCents: -Math.abs(Number(item.grossCents ?? Math.round(Number(item.total || 0) * 100))),
-        total: -Math.abs(Number(item.total || 0)),
-        unitPrice: -Math.abs(Number(item.unitPrice || 0)),
-        originalTotal: -Math.abs(Number(item.originalTotal || item.total || 0)),
-        originalUnitPrice: -Math.abs(Number(item.originalUnitPrice || item.unitPrice || 0)),
-        netTotal: -Math.abs(Number(item.netTotal || 0)),
-        taxAmount: -Math.abs(Number(item.taxAmount || 0))
-      }))
-      : [{ title: text || "Korrektur / Kulanz", name: text || "Korrektur / Kulanz", type: "service", quantity: 1, unitPrice: -Math.abs(amount), total: -Math.abs(amount), taxRate: 0 }];
     const credit = {
       id: `credit_${crypto.randomUUID?.() || Date.now()}`,
       companyId: receipt.companyId,
@@ -3247,10 +3252,11 @@
       completedAt: now.toISOString(),
       sourceActivityDate: `${receiptDate} • ${receiptTime}`,
       isFull,
-      items,
+      reason: text,
+      correctionPositions: isFull ? undefined : [{ sourcePosition: state.creditPosition, amountCents: Math.round(amount * 100) }],
       total: -Math.abs(amount),
       activity: [
-        { label: isFull ? "Gesamtgutschrift erstellt" : "Teilgutschrift erstellt", date: `${receiptDate} • ${receiptTime}`, occurredAt: now.toISOString() },
+        { label: isFull ? "Rechnungskorrektur erstellt" : "Teilkorrektur erstellt", date: `${receiptDate} • ${receiptTime}`, occurredAt: now.toISOString() },
         { label: `Bezug auf ${receipt.number}`, date: receipt.date }
       ]
     };
@@ -3273,7 +3279,7 @@
       applySettingsRecord(result.settingsRecord);
       if (!result.receipt) throw new Error("Die Gutschrift wurde nicht bestätigt.");
       state.receiptDetailId = result.receipt.id;
-      state.successNotice = `${isFull ? "Gesamtgutschrift" : "Teilgutschrift"} ${result.receipt.number} wurde lokal gespeichert.`;
+      state.successNotice = `${isFull ? "Rechnungskorrektur" : "Teilkorrektur"} ${result.receipt.number} wurde lokal gespeichert.`;
       saved = true;
     } catch (error) {
       logPersistenceError("Gutschrift speichern fehlgeschlagen", error);
@@ -4213,10 +4219,10 @@
   }
 
   function openPaymentCapture(receipt) {
-    if (!receipt || receipt.type !== "receipt" || receipt.paymentStatus !== "open" || receipt.status === "cancelled") return;
+    if (!receipt || persistence.receiptOutstandingCents(receipt, data.receipts) <= 0) return;
     state.paymentCaptureReceiptId = receipt.id;
     openBottomSheet("Zahlung erfassen", `<div class="payment-capture-sheet">
-      <p><strong>${escapeHtml(receipt.number)}</strong><span>${escapeHtml(receiptCustomerLabel(receipt))} · ${formatCurrency(receipt.total)}</span></p>
+      <p><strong>${escapeHtml(receipt.number)}</strong><span>${escapeHtml(receiptCustomerLabel(receipt))} · ${formatCurrency(persistence.receiptOutstandingCents(receipt, data.receipts) / 100)}</span></p>
       <div role="group" aria-label="Tatsächliche Zahlungsart">
         ${receiptPaymentChoices(receipt).map(choice => `<button type="button" data-payment-capture-method="${escapeHtml(choice.id)}"><span aria-hidden="true">${escapeHtml(choice.icon)}</span><strong>${escapeHtml(choice.title)}</strong></button>`).join("")}
       </div>
@@ -4247,8 +4253,8 @@
         time,
         displayDate: `${date} · ${time}`,
         paymentMethod: method.title,
-        amountCents: Math.round(Number(receipt.total || 0) * 100),
-        detail: `${method.title} · ${formatCurrency(receipt.total)}`
+        amountCents: persistence.receiptOutstandingCents(receipt, data.receipts),
+        detail: `${method.title} · ${formatCurrency(persistence.receiptOutstandingCents(receipt, data.receipts) / 100)}`
       }, persistence.snapshotReceipts(data, persistence.tenantId));
       applyReceiptsRecord(result.record);
       return result.recorded === true;
@@ -8666,9 +8672,9 @@
       const maximumCredit = Math.max(0, Number(receipt.total || 0) - alreadyCredited);
       if (maximumCredit <= 0.009) return;
       openConfirmDialog({
-        title: "Gesamten Restbetrag gutschreiben?",
-        text: `Es wird eine Gesamtgutschrift über ${formatCurrency(maximumCredit)} zu ${receipt.number} erstellt.`,
-        confirmLabel: "Gutschrift erstellen",
+        title: "Verbleibenden Rest korrigieren?",
+        text: `Es wird eine Rechnungskorrektur über ${formatCurrency(maximumCredit)} zu ${receipt.number} erstellt. Eine Rückzahlung wird nicht erfasst.`,
+        confirmLabel: "Rechnungskorrektur erstellen",
         action: "credit-current-receipt",
         danger: false
       });
@@ -9298,7 +9304,8 @@
       const fd = new FormData(creditForm);
       const amount = Number(String(fd.get("creditAmount") || "").replace(",", "."));
       const text = String(fd.get("creditText") || "").trim();
-      if (!Number.isFinite(amount) || amount <= 0 || amount > receipt.total || !text) return;
+      state.creditPosition = Number(fd.get("creditPosition"));
+      if (!Number.isFinite(amount) || amount <= 0 || !text) return;
       state.creditAmount = String(amount);
       state.creditText = text;
       await createCredit(receipt, amount, text, false);
@@ -9615,21 +9622,7 @@
         sortKey: now.toISOString(),
         completedAt: now.toISOString(),
         sourceActivityDate: `${date} • ${time}`,
-        items: receipt.items.map(item => ({
-          ...item,
-          unitPriceCents: -Math.abs(Number(item.unitPriceCents ?? Math.round(Number(item.unitPrice || 0) * 100))),
-          originalUnitPriceCents: -Math.abs(Number(item.originalUnitPriceCents ?? Math.round(Number(item.originalUnitPrice || item.unitPrice || 0) * 100))),
-          totalCents: -Math.abs(Number(item.totalCents ?? Math.round(Number(item.total || 0) * 100))),
-          originalTotalCents: -Math.abs(Number(item.originalTotalCents ?? Math.round(Number(item.originalTotal || item.total || 0) * 100))),
-          netCents: -Math.abs(Number(item.netCents ?? Math.round(Number(item.netTotal || 0) * 100))),
-          taxCents: -Math.abs(Number(item.taxCents ?? Math.round(Number(item.taxAmount || 0) * 100))),
-          total: -Math.abs(Number(item.total || 0)),
-          unitPrice: -Math.abs(Number(item.unitPrice || 0)),
-          originalTotal: -Math.abs(Number(item.originalTotal || item.total || 0)),
-          originalUnitPrice: -Math.abs(Number(item.originalUnitPrice || item.unitPrice || 0)),
-          netTotal: -Math.abs(Number(item.netTotal || 0)),
-          taxAmount: -Math.abs(Number(item.taxAmount || 0))
-        })),
+        reason: "Vollstorno des Ursprungsbelegs",
         total: -Math.abs(Number(receipt.total || 0)),
         activity: [
           { label: "Stornobeleg erstellt", date: `${date} • ${time}`, occurredAt: now.toISOString() },
@@ -9681,7 +9674,7 @@
 
       closeDiscardDialog();
       if (maximumCredit > 0.009) {
-        await createCredit(receipt, maximumCredit, "Gesamtgutschrift", true);
+        await createCredit(receipt, maximumCredit, "Vollständige Korrektur des Restbetrags", true);
       }
       return;
     }

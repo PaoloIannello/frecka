@@ -1,5 +1,9 @@
 # FRECKA-Exportkern Version 1
 
+## COMPLIANCE-005 – normale Korrekturbelege
+
+Neue positionsbezogene Korrekturen werden aus ihrem gespeicherten Snapshot als **Rechnungskorrektur** oder **Teilkorrektur** ausgegeben; historische Gutschriften behalten ihre bisherige Bezeichnung. Die bestehenden CSV-Spalten und Dateien bleiben erhalten. Negative Netto-/Steuer-/Bruttowerte entsprechen exakt den korrigierten Ursprungspositionsanteilen. Der Zahlungsstatus lautet für neue Korrekturen **Rückzahlung nicht erfasst** oder **Forderung gemindert**, nicht pauschal „Bezahlt“. Beleg-PDF und Public Viewer verwenden dieselbe Abgrenzung. Der Export bestätigt keine tatsächliche Rückzahlung und führt sie nicht aus. Die Gutschein-Kategorien aus COMPLIANCE-004F bleiben unverändert.
+
 ## COMPLIANCE-004F – Dokument- und Exporttrennung
 
 Der lokale Folgestand ersetzt die bisherige vermischte Summierung von Gutscheinverkäufen und Einlösungen. Quelle bleiben ausschließlich der zentrale validierte Snapshot und die gespeicherten `voucherSaleTaxSnapshot`-/`voucherRedemptionTaxSnapshot`-Werte; es wird keine Steuer neu berechnet und keine Persistenz geändert.

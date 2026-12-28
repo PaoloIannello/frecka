@@ -28,7 +28,10 @@
     { code: "receipt", label: "Beleg", title: "Digitaler Beleg" },
     { code: "voucher-sale", label: "Gutscheinverkauf", title: "Verkaufsbeleg" },
     { code: "credit", label: "Gutschrift", title: "Gutschrift" },
-    { code: "cancellation", label: "Stornobeleg", title: "Stornobeleg" }
+    { code: "cancellation", label: "Stornobeleg", title: "Stornobeleg" },
+    // Append-only codes: historical FPD/v1 links retain their exact meaning.
+    { code: "credit", label: "Rechnungskorrektur", title: "Rechnungskorrektur" },
+    { code: "credit", label: "Teilkorrektur", title: "Teilkorrektur" }
   ]);
   const paymentMethods = Object.freeze(["Bar", "Karte", "Gutschein", "Später", "Gutschein + Bar", "Gutschein + Karte", "Noch nicht erfasst"]);
   const voucherStatuses = Object.freeze([
@@ -151,8 +154,8 @@
     }
     return [
       trimmed(model.number),
-      receiptKindCodes[trimmed(model.kind?.code)],
-      model.paymentStatus === "open" ? 1 : 0,
+      model.correctionKind && model.kind?.code === "credit" ? (model.correctionKind === "partial" ? 5 : 4) : receiptKindCodes[trimmed(model.kind?.code)],
+      model.correctionKind ? (model.paymentStatusLabel === "Rückzahlung nicht erfasst" ? 2 : 3) : model.paymentStatus === "open" ? 1 : 0,
       paymentMethodProjection(model.paymentMethod),
       compactDateTime(model.dateTime),
       issuerProjection(model.issuer),
@@ -280,6 +283,7 @@
     const number = stringField(fields[0], "Belegnummer", 80);
     const kindIndex = integerField(fields[1], "Belegart", { minimum: 0, maximum: receiptKinds.length - 1 });
     const kind = receiptKinds[kindIndex];
+    const correctionPayment = kindIndex >= 3 && [2, 3].includes(fields[2]);
     const positionsInput = arrayField(fields[8], "Positionen");
     if (!positionsInput.length || positionsInput.length > MAX_POSITIONS) {
       throw publicError("PUBLIC_DOCUMENT_INVALID", "Die Anzahl der Positionen im digitalen Dokument ist ungültig.");
@@ -330,9 +334,10 @@
       kind: {
         ...kind
       },
-      status: fields[2] === 1 ? "Offen" : "Bezahlt",
-      paymentStatus: fields[2] === 1 ? "open" : fields[2] === 0 ? "paid" : (() => { throw publicError("PUBLIC_DOCUMENT_INVALID", "Der Zahlungsstatus im digitalen Dokument ist ungültig."); })(),
-      paymentStatusLabel: fields[2] === 1 ? "Offen" : "Bezahlt",
+      correctionKind: correctionPayment ? (kindIndex === 5 ? "partial" : "full") : null,
+      status: correctionPayment ? (fields[2] === 2 ? "Rückzahlung nicht erfasst" : "Forderung gemindert") : fields[2] === 1 ? "Offen" : "Bezahlt",
+      paymentStatus: fields[2] === 1 ? "open" : fields[2] === 0 || correctionPayment ? "paid" : (() => { throw publicError("PUBLIC_DOCUMENT_INVALID", "Der Zahlungsstatus im digitalen Dokument ist ungültig."); })(),
+      paymentStatusLabel: correctionPayment ? (fields[2] === 2 ? "Rückzahlung nicht erfasst" : "Forderung gemindert") : fields[2] === 1 ? "Offen" : "Bezahlt",
       paymentMethod: hydratePaymentMethod(fields[3]),
       dateTime: expandDateTime(fields[4], "Belegdatum"),
       issuer: hydrateIssuer(fields[5]),
@@ -365,7 +370,10 @@
         const textFields = arrayField(fields[15], "Belegtexte", 2);
         return {
           thankYou: stringField(textFields[0], "Dankestext", 500),
-          footer: stringField(textFields[1], "Fußtext", 700, { optional: true })
+          // A marked correction adds up to 300 characters of reason, its source
+          // number and the refund notice to an otherwise valid receipt footer.
+          // Keep the text intact; global transport/URL/QR limits remain unchanged.
+          footer: stringField(textFields[1], "Fußtext", correctionPayment ? 1200 : 700, { optional: true })
         };
       })()
     };

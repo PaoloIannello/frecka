@@ -1235,11 +1235,15 @@ body.work-mode:not(.catalog-mode) .flow-page {
 }
 .credit-form label {
   display: grid;
+  min-width: 0;
   gap: 7px;
   font-weight: 800;
 }
-.credit-form input {
+.credit-form input,
+.credit-form select {
   width: 100%;
+  min-width: 0;
+  max-width: 100%;
   min-height: 54px;
   border: 1px solid var(--border);
   border-radius: 14px;

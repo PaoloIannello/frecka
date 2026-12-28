@@ -283,6 +283,10 @@
   }
 
   function receiptKind(receipt) {
+    if (receipt.correctionSnapshot && (receipt.type === "credit" || receipt.receiptType === "credit")) {
+      const label = receipt.correctionSnapshot.kind === "partial" ? "Teilkorrektur" : "Rechnungskorrektur";
+      return { code: "credit", label, title: label };
+    }
     if (receipt.receiptKind === "voucher-sale") return { code: "voucher-sale", label: "Gutscheinverkauf", title: "Verkaufsbeleg" };
     if (receipt.type === "credit" || receipt.receiptType === "credit") return { code: "credit", label: "Gutschrift", title: "Gutschrift" };
     if (receipt.type === "cancellation" || receipt.receiptType === "cancellation") return { code: "cancellation", label: "Stornobeleg", title: "Stornobeleg" };
@@ -292,6 +296,7 @@
   }
 
   function receiptStatus(receipt) {
+    if (receipt.correctionSnapshot) return receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst" : "Forderung gemindert";
     if (receipt.status === "cancelled") return "Storniert";
     if (receipt.status === "credited") return "Gutgeschrieben";
     if (receipt.status === "partially-credited") return "Teilgutschrift";
@@ -410,8 +415,14 @@
     // Legacy text-only receipts are untouched. Early marked snapshots may already
     // contain these exact generated lines; do not emit them twice.
     const storedFooter = trimmed(receipt.receiptTextSnapshot?.footerText);
+    if (receipt.correctionSnapshot) {
+      requiredTexts.push(`Korrektur zu ${trimmed(receipt.references?.originalReceiptNumber || receipt.reference)}. ${trimmed(receipt.correctionSnapshot.reason)}`);
+      requiredTexts.push(receipt.correctionSnapshot.refundStatus === "not-recorded"
+        ? "Diese Rechnungskorrektur bestätigt keine Rückzahlung."
+        : "Die offene Forderung wird um den Korrekturbetrag gemindert.");
+    }
     const footer = requiredTexts.length
-      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join(saleTax || redemptionTax ? " " : "\n")
+      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join(saleTax || redemptionTax || receipt.correctionSnapshot ? " " : "\n")
       : storedFooter;
     const customerFields = customerDocumentFields(receipt, number, kind, options);
     const voucherPayment = receipt.voucherPayment && typeof receipt.voucherPayment === "object" ? {
@@ -434,6 +445,7 @@
       kind: saleTax ? { ...kind, label: saleTax.taxableAtSale ? "Einzweckgutschein – Verkauf" : "Mehrzweckgutschein – Ausgabe",
         title: saleTax.taxableAtSale ? kind.title : "Ausgabebeleg" }
         : redemptionTax ? { ...kind, label: redemptionTax.treatment === "single-purpose" ? "Einzweckgutschein – Einlösung" : "Mehrzweckgutschein – Einlösung" } : kind,
+      correctionKind: receipt.correctionSnapshot?.kind || null,
       taxPresentation: saleTax || redemptionTax ? {
         showTaxes: saleTax?.taxableAtSale === true || Boolean(redemptionTax),
         netLabel: redemptionTax?.treatment === "single-purpose" ? "Netto der Zuzahlung" : "Netto",
@@ -442,7 +454,7 @@
       } : null,
       status: receiptStatus(receipt),
       paymentStatus: receipt.paymentStatus === "open" ? "open" : "paid",
-      paymentStatusLabel: receipt.paymentStatus === "open" ? "Offen" : "Bezahlt",
+      paymentStatusLabel: receipt.correctionSnapshot ? receiptStatus(receipt) : receipt.paymentStatus === "open" ? "Offen" : "Bezahlt",
       paymentMethod: trimmed(receipt.paymentMethod || receipt.payment) || "Noch nicht erfasst",
       dateTime: formatGermanDateTime({ date: receipt.date, time: receipt.time, iso: receipt.completedAt || receipt.createdAt || receipt.sortKey }),
       issuer,
@@ -844,7 +856,7 @@
       y -= 3;
     }
     line("Zahlungsstatus", model.paymentStatusLabel, { bold: true });
-    if (model.paymentStatus !== "open") line("Zahlungsart", model.paymentMethod, { bold: true });
+    if (!model.correctionKind && model.paymentStatus !== "open") line("Zahlungsart", model.paymentMethod, { bold: true });
     if (model.voucherPayment) {
       line(`Gutschein ${model.voucherPayment.code || ""}`.trim(), formatMoney(model.voucherPayment.amountCents), { bold: true });
     }

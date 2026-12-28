@@ -1742,6 +1742,7 @@
           overrunConfirmed: false, plausibilityConfirmed: false });
         const credit = await client.commitReceiptCorrection(original.receipt.id, {
           id: "prescription-credit", type: "credit", total: -10,
+          reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }],
           items: [{ title: "Kulanz", quantity: 1, unitPrice: -10, total: -10 }],
           completedAt: "2030-01-06T09:00:00.000Z", isFull: false
         }, original.receiptsRecord);
@@ -1770,17 +1771,25 @@
         ];
         assertEqual(api.prescriptionUsage(prescription, [...credit.record.receipts, ...ignoredCorrections]).usedUnits, 1,
           "Gesamt-, Produktgutschrift oder Storno ohne Rezept veränderten den Verbrauch");
-        const cancelled = await client.commitReceiptCorrection(original.receipt.id, {
+        await assertRejects(() => client.commitReceiptCorrection(original.receipt.id, {
           id: "prescription-cancellation", type: "cancellation", total: -39,
           items: original.receipt.items.map(item => ({ ...item, unitPrice: -39, total: -39 })),
           completedAt: "2030-01-06T10:00:00.000Z"
-        }, credit.record);
-        assertEqual(api.prescriptionUsage(prescription, cancelled.record.receipts).usedUnits, 0, "Vollstorno gab nicht genau eine Nutzung frei");
-        const repeated = await client.commitReceiptCorrection(original.receipt.id, {
+        }, credit.record), "RECEIPT_NOT_CORRECTABLE", "Vollstorno nach Teilkorrektur");
+        const secondDraft = receiptDraftFixture("prescription-second-cancel-source");
+        const secondReview = await client.reviewPrescriptionAssignment(secondDraft, { prescriptionId: "prescription-one" }, credit.record);
+        const second = await client.commitReceipt(secondDraft, await client.readSettings(), credit.record, {
+          prescriptionId: "prescription-one", reviewToken: secondReview.reviewToken, overrunConfirmed: false, plausibilityConfirmed: false
+        });
+        const cancelled = await client.commitReceiptCorrection(second.receipt.id, {
+          id: "prescription-clean-cancellation", type: "cancellation", total: -39, completedAt: "2030-01-06T10:00:00.000Z"
+        }, second.receiptsRecord);
+        assertEqual(api.prescriptionUsage(prescription, cancelled.record.receipts).usedUnits, 1, "Vollstorno gab nicht genau eine Nutzung frei");
+        const repeated = await client.commitReceiptCorrection(second.receipt.id, {
           id: "prescription-cancellation-repeat", type: "cancellation", total: -39,
           items: original.receipt.items, completedAt: "2030-01-06T10:01:00.000Z"
         }, cancelled.record);
-        assertEqual(api.prescriptionUsage(prescription, repeated.record.receipts).usedUnits, 0, "Wiederholter Storno veränderte Verbrauch erneut");
+        assertEqual(api.prescriptionUsage(prescription, repeated.record.receipts).usedUnits, 1, "Wiederholter Storno veränderte Verbrauch erneut");
       } },
       { name: "PODOLOGY-002: Verwendete Stammdaten und interne Notiz sind gesperrt, Archivierung bleibt möglich", run: async () => {
         const client = context.makeClient("prescription-readonly-used");
@@ -2330,15 +2339,16 @@
         const historical = clone(committed.treatmentRecord);
         const credit = await client.commitReceiptCorrection(committed.receipt.id, {
           id: "treatment-credit", type: "credit", total: -10,
+          reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }],
           items: [{ title: "Kulanz", quantity: 1, unitPrice: -10, total: -10 }],
           completedAt: "2030-01-06T09:00:00.000Z", isFull: false
         }, committed.receiptsRecord);
         assertDeepEqual((await client.readTreatmentRecords()).treatmentRecords[0], historical, "Gutschrift veränderte Behandlungssnapshot");
-        await client.commitReceiptCorrection(committed.receipt.id, {
+        await assertRejects(() => client.commitReceiptCorrection(committed.receipt.id, {
           id: "treatment-cancellation", type: "cancellation", total: -39,
           items: committed.receipt.items.map(item => ({ ...item, unitPrice: -39, total: -39 })),
           completedAt: "2030-01-06T10:00:00.000Z"
-        }, credit.record);
+        }, credit.record), "RECEIPT_NOT_CORRECTABLE", "Vollstorno nach Teilkorrektur darf keine Behandlung verändern");
         const customers = await client.readCustomers();
         customers.customers.find(customer => customer.id === historical.customerId).active = false;
         await client.writeCustomers(customers);
@@ -3475,7 +3485,8 @@
           assertEqual(cancelled.receipt.number, "ST-2030-000106", "Legacy-Storno setzte den historischen Stand nicht fort");
           const secondNormal = await client.commitReceipt(profileDraft("legacy-credit-source", settings, settings.activeCompanyId, "2030-03-01T12:00:00.000Z"), cancelled.settingsRecord, cancelled.record);
           const credited = await client.commitReceiptCorrection(secondNormal.receipt.id, {
-            id: "legacy-gs-next", type: "credit", total: -10, completedAt: "2030-03-01T13:00:00.000Z"
+            id: "legacy-gs-next", type: "credit", total: -10, completedAt: "2030-03-01T13:00:00.000Z",
+            reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }]
           }, secondNormal.receiptsRecord);
           assertEqual(credited.receipt.number, "GS-2030-000106", "Legacy-Gutschrift setzte den historischen Stand nicht fort");
         }
@@ -3519,7 +3530,8 @@
 
           const frCreditSource = await client.commitReceipt(profileDraft("fr-credit-source", frCancellation.settingsRecord, firstId, "2030-02-01T12:00:00.000Z"), frCancellation.settingsRecord, frCancellation.record);
           const frCredit = await client.commitReceiptCorrection(frCreditSource.receipt.id, {
-            id: "fr-gs-1", type: "credit", total: -10, completedAt: "2030-02-01T12:30:00.000Z"
+            id: "fr-gs-1", type: "credit", total: -10, completedAt: "2030-02-01T12:30:00.000Z",
+            reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }]
           }, frCreditSource.receiptsRecord);
           assertEqual(frCredit.receipt.number, "FR-GS-2030-000001", "FR-Gutschrift nutzte nicht den eigenen Kreis");
           assertEqual(frCredit.receipt.companyId, firstId, "Gutschrift verlor das Ursprungsprofil");
@@ -3575,8 +3587,8 @@
           const c2031 = await client.commitReceipt(profileDraft("year-credit-source-2031", c2030.settingsRecord, firstId, "2030-12-31T23:20:00.000Z", {
             date: "01.01.2031"
           }), c2030.settingsRecord, c2030.receiptsRecord);
-          const gs2030 = await client.commitReceiptCorrection(c2030.receipt.id, { id: "year-gs-2030", type: "credit", total: -10, completedAt: "2030-12-31T22:30:00.000Z" }, c2031.receiptsRecord);
-          const gs2031 = await client.commitReceiptCorrection(c2031.receipt.id, { id: "year-gs-2031", type: "credit", total: -10, date: "01.01.2031", completedAt: "2030-12-31T23:30:00.000Z" }, gs2030.record);
+          const gs2030 = await client.commitReceiptCorrection(c2030.receipt.id, { id: "year-gs-2030", type: "credit", total: -10, reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }], completedAt: "2030-12-31T22:30:00.000Z" }, c2031.receiptsRecord);
+          const gs2031 = await client.commitReceiptCorrection(c2031.receipt.id, { id: "year-gs-2031", type: "credit", total: -10, reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }], date: "01.01.2031", completedAt: "2030-12-31T23:30:00.000Z" }, gs2030.record);
           assertEqual(gs2030.receipt.number, "FR-GS-2030-000001", "Gutschriftkreis 2030 ist falsch");
           assertEqual(gs2031.receipt.number, "FR-GS-2031-000001", "Gutschriftkreis wurde 2031 nicht zurückgesetzt");
         }
@@ -4115,7 +4127,8 @@
             settings.companies[1].paymentChoices = [{ id: "paypal", title: "PayPal", active: true }];
             settings = await client.writeSettings(settings);
             const foreignCredited = await client.commitReceiptCorrection(receipts[1 - targetIndex].id, {
-              id: `foreign-existing-credit-${targetIndex}`, type: "credit", total: -15, completedAt: "2030-07-02T11:00:00.000Z"
+              id: `foreign-existing-credit-${targetIndex}`, type: "credit", total: -15, completedAt: "2030-07-02T11:00:00.000Z",
+              reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1500 }]
             }, record);
             record = foreignCredited.record;
             settings = foreignCredited.settingsRecord;
@@ -4167,11 +4180,12 @@
             const paid = await client.recordReceiptPayment(target.id, { paymentChoiceId: choice.id, paymentMethod: choice.title, amountCents: 3900 }, record);
             const noted = await client.saveReceiptNote(target.id, "Nur Zielunternehmen", {}, paid.record);
             assertDeepEqual(noted.record.receipts.find(receipt => receipt.id === other.id), otherBefore, "Fremder Beleg wurde geändert");
-            const credited = await client.commitReceiptCorrection(target.id, { id: `credit-id-${targetIndex}`, type: "credit", total: -10, completedAt: "2030-07-02T12:00:00.000Z" }, noted.record);
+            const credited = await client.commitReceiptCorrection(target.id, { id: `credit-id-${targetIndex}`, type: "credit", total: -10, reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }], completedAt: "2030-07-02T12:00:00.000Z" }, noted.record);
             assertEqual(credited.receipt.companyId, target.companyId, "Gutschrift im falschen Unternehmen");
             assertEqual(credited.receipt.references.originalReceiptId, target.id, "Gutschrift ohne stabile Ursprungs-ID");
             assertDeepEqual(credited.receipt.companySnapshot, target.companySnapshot, "Gutschrift änderte historischen Aussteller");
-            const cancelled = await client.commitReceiptCorrection(target.id, { id: `cancel-id-${targetIndex}`, type: "cancellation", total: -39, completedAt: "2030-07-02T13:00:00.000Z" }, credited.record);
+            await assertRejects(() => client.commitReceiptCorrection(target.id, { id: `blocked-cancel-id-${targetIndex}`, type: "cancellation", total: -39 }, credited.record), "RECEIPT_NOT_CORRECTABLE", "Vollstorno nach Teilkorrektur");
+            const cancelled = await client.commitReceiptCorrection(target.id, { id: `cancel-id-${targetIndex}`, type: "credit", isFull: true, total: -29, completedAt: "2030-07-02T13:00:00.000Z" }, credited.record);
             assertEqual(cancelled.receipt.companyId, target.companyId, "Storno im falschen Unternehmen");
             assertEqual(cancelled.receipt.references.originalReceiptId, target.id, "Storno ohne stabile Ursprungs-ID");
             assertDeepEqual(cancelled.settingsRecord.companies[1 - targetIndex].receiptSettings.numbering, otherCounter, "Fremder Zähler geändert");
@@ -4327,6 +4341,7 @@
           assertEqual(cancelled.receipt.number, "CTS-ST-2030-000001", "Stornokreis des Beta-Profils ist falsch");
           const credited = await client.commitReceiptCorrection(second.receipt.id, {
             id: "beta-cts-gs-1", companyId: fixture.companyId, type: "credit", total: -10,
+            reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }],
             completedAt: "2030-07-02T13:00:00.000Z"
           }, cancelled.record);
           assertEqual(credited.receipt.number, "CTS-GS-2030-000001", "Gutschriftkreis des Beta-Profils ist falsch");
@@ -6284,6 +6299,353 @@
     ];
   }
 
+  function buildNormalCorrectionTests(context) {
+    const partial = (id, cents, sourcePosition = 1) => ({ id, type: "credit", reason: "Preis der Ursprungsposition korrigiert",
+      totalCents: -cents, correctionPositions: [{ sourcePosition, amountCents: cents }], completedAt: "2030-01-06T10:00:00.000Z" });
+    const origin = async (suffix, overrides = {}) => {
+      const client = context.makeClient(`compliance005-${suffix}`);
+      const settings = recordFixture(client.tenantId, "completed");
+      const saved = await client.commitReceipt(receiptDraftFixture(`normal-${suffix}`, overrides), settings, receiptsRecordFixture(client.tenantId));
+      return { client, saved };
+    };
+    return [
+      { name: "COMPLIANCE-005: Teilkorrektur und Rest verbrauchen ursprüngliche Steuer centgenau", run: async () => {
+        const { client, saved } = await origin("rounding");
+        const source = clone(saved.receipt);
+        let record = saved.receiptsRecord;
+        let tax = 0, net = 0, gross = 0;
+        for (const [index, amount] of [1, 999, 1000, 1900].entries()) {
+          const result = await client.commitReceiptCorrection(source.id, partial(`rounding-${index}`, amount), record);
+          assertEqual(result.receipt.positions[0].taxRate, 19, "Originalsteuersatz verloren");
+          assertEqual(result.receipt.totalCents, result.receipt.positions[0].totalCents, "Wurzel und Position weichen ab");
+          assertEqual(result.receipt.netTotalCents + result.receipt.taxTotalCents, result.receipt.totalCents, "Netto + Steuer ungleich Brutto");
+          assertEqual(result.receipt.paymentEvents.length, 0, "Korrektur kopierte Zahlung als Rückzahlung");
+          tax += result.receipt.taxTotalCents; net += result.receipt.netTotalCents; gross += result.receipt.totalCents;
+          record = result.record;
+        }
+        assertEqual(gross, -source.totalCents, "Bruttorest nicht exakt verbraucht");
+        assertEqual(tax, -source.taxTotalCents, "Steuerrest nicht exakt verbraucht");
+        assertEqual(net, -source.netTotalCents, "Nettorest nicht exakt verbraucht");
+        const reloaded = (await client.readReceipts()).receipts.find(entry => entry.id === source.id);
+        assertEqual(reloaded.status, "credited", "Reload verliert Abschlussstatus");
+        assertDeepEqual(reloaded.positions, source.positions, "Originalpositionen verändert");
+        assertDeepEqual(reloaded.taxSnapshot, source.taxSnapshot, "Originalsteuerstatus verändert");
+      } },
+      { name: "COMPLIANCE-005: Betrag, Position, freie Kulanz und konkurrierende Restkorrektur sind hart begrenzt", run: async () => {
+        const { client, saved } = await origin("guards");
+        const before = await client.readSettings();
+        for (const request of [partial("zero", 0), partial("negative", -1), partial("over", 3901), partial("fraction", 1.5), partial("foreign-position", 100, 2),
+          { id: "free", type: "credit", total: -10 },
+          { ...partial("duplicate", 100), correctionPositions: [{ sourcePosition: 1, amountCents: 50 }, { sourcePosition: 1, amountCents: 50 }] },
+          { ...partial("mismatch", 100), totalCents: -200 }]) {
+          await assertRejects(() => client.commitReceiptCorrection(saved.receipt.id, request, saved.receiptsRecord), "CORRECTION_AMOUNT_INVALID", request.id);
+        }
+        assertDeepEqual(await client.readSettings(), before, "Abgelehnte Korrektur verbrauchte Nummer");
+        const results = await Promise.allSettled([1, 2].map(index => client.commitReceiptCorrection(saved.receipt.id, partial(`race-${index}`, 3000), saved.receiptsRecord)));
+        assertEqual(results.filter(result => result.status === "fulfilled").length, 1, "Zwei konkurrierende Überkorrekturen bestätigt");
+        assertEqual(results.find(result => result.status === "rejected").reason.code, "CORRECTION_AMOUNT_INVALID", "Falscher Restfehler");
+        const record = await client.readReceipts();
+        await assertRejects(() => client.commitReceiptCorrection(saved.receipt.id, { id: "full-after-part", type: "cancellation", total: -39 }, record), "RECEIPT_NOT_CORRECTABLE", "Vollstorno nach Teilkorrektur");
+        const rest = await client.commitReceiptCorrection(saved.receipt.id, { id: "safe-rest", type: "credit", isFull: true, total: -9 }, record);
+        const retry = await client.commitReceiptCorrection(saved.receipt.id, { id: "safe-rest", type: "credit", isFull: true, total: -9 }, record);
+        assertEqual(retry.created, false, "Wiederholung erzeugte zweite Restkorrektur");
+        assertEqual(rest.receipt.totalCents, -900, "Falscher Restbetrag");
+      } },
+      { name: "COMPLIANCE-005: Gemischte Originalsteuersätze und Rabatte bleiben positionsbezogen", run: async () => {
+        const items = [19, 7, 0].map((rate, index) => {
+          const tax = api.calculateReceiptTax(1070, rate, "vat");
+          return { title: `Position ${index + 1}`, quantity: 1, unitPrice: 12, originalUnitPrice: 12, originalTotal: 12,
+            total: 10.70, discountTotal: 1.30, taxRate: rate, netCents: tax.netCents, taxCents: tax.taxCents };
+        });
+        const { client, saved } = await origin("mixed", { items, total: 32.10, originalTotal: 36, discountTotal: 3.90,
+          netTotal: items.reduce((sum, item) => sum + item.netCents, 0) / 100,
+          taxTotal: items.reduce((sum, item) => sum + item.taxCents, 0) / 100, taxGroups: [] });
+        const part = await client.commitReceiptCorrection(saved.receipt.id, partial("mixed-part", 535, 2), saved.receiptsRecord);
+        assertEqual(part.receipt.positions[0].taxRate, 7, "Falsche Position besteuert");
+        const rest = await client.commitReceiptCorrection(saved.receipt.id, { id: "mixed-rest", type: "credit", isFull: true }, part.record);
+        assertEqual(part.receipt.taxTotalCents + rest.receipt.taxTotalCents, -saved.receipt.taxTotalCents, "Gemischte Steuer nicht neutralisiert");
+        assertEqual(rest.receipt.positions.length, 3, "Rest verlor Positionen");
+      } },
+      { name: "COMPLIANCE-005: Offene Forderung sinkt, Vollkorrektur erlaubt keine Zahlung", run: async () => {
+        const { client, saved } = await origin("open", { paymentStatus: "open", payment: null, paymentMethod: null, paymentEvents: [] });
+        const part = await client.commitReceiptCorrection(saved.receipt.id, partial("open-part", 1000), saved.receiptsRecord);
+        assertEqual(api.receiptOutstandingCents(part.sourceReceipt, part.record.receipts), 2900, "Forderung nicht gemindert");
+        await assertRejects(() => client.recordReceiptPayment(saved.receipt.id, { amountCents: 3900, paymentMethod: "Bar" }, part.record), "RECEIPT_NOT_PAYABLE", "Originalbetrag statt Restzahlung");
+        const paid = await client.recordReceiptPayment(saved.receipt.id, { amountCents: 2900, paymentMethod: "Bar" }, part.record);
+        assertEqual(paid.receipt.paymentEvents.at(-1).amountCents, 2900, "Falsche Zahlung verbucht");
+        const second = await origin("open-full", { paymentStatus: "open", payment: null, paymentMethod: null, paymentEvents: [] });
+        const full = await second.client.commitReceiptCorrection(second.saved.receipt.id, { id: "open-full-credit", type: "credit", isFull: true }, second.saved.receiptsRecord);
+        await assertRejects(() => second.client.recordReceiptPayment(second.saved.receipt.id, { paymentMethod: "Bar" }, full.record), "RECEIPT_NOT_PAYABLE", "Zahlung nach Vollkorrektur");
+      } },
+      { name: "COMPLIANCE-005: Kleinunternehmerkorrektur behält Nullsteuer und ursprünglichen Hinweis", run: async () => {
+        const client = context.makeClient("compliance005-small-business");
+        const settings = recordFixture(client.tenantId, "completed");
+        settings.taxSettings.status = "small-business";
+        const draft = receiptDraftFixture("small-business-correction", {
+          items: [{ title: "Leistung", quantity: 1, unitPrice: 39, originalUnitPrice: 39, total: 39, originalTotal: 39, taxRate: 0, netTotal: 39, taxAmount: 0 }],
+          netTotal: 39, taxTotal: 0, taxGroups: [{ rate: 0, net: 39, tax: 0, gross: 39 }],
+          taxSnapshot: { status: "small-business", notice: "Gemäß § 19 UStG wird keine Umsatzsteuer berechnet." }
+        });
+        const saved = await client.commitReceipt(draft, settings, receiptsRecordFixture(client.tenantId));
+        const changed = await client.readSettings();
+        changed.taxSettings.status = "vat";
+        await client.writeSettings(changed);
+        const result = await client.commitReceiptCorrection(saved.receipt.id, partial("small-business-part", 1000), saved.receiptsRecord);
+        assertEqual(result.receipt.taxTotalCents, 0, "Heutige Steuer wurde nachträglich berechnet");
+        assertEqual(result.receipt.netTotalCents, -1000, "Kleinunternehmernetto falsch");
+        assertDeepEqual(result.receipt.taxSnapshot, saved.receipt.taxSnapshot, "Historischer Kleinunternehmerstatus verloren");
+        assert(documentApi.createReceiptDocumentModel(result.receipt, documentOptions()).texts.footer.includes("§ 19"), "Kleinunternehmerhinweis fehlt");
+      } },
+      { name: "COMPLIANCE-005: Fehlgeschlagener Vollstorno hinterlässt weder Nummer noch Teilzustand", run: async () => {
+        const { client, saved } = await origin("rollback");
+        const settings = await client.readSettings();
+        const receipts = await client.readReceipts();
+        const database = await client.openDatabase();
+        database.close();
+        await assertRejects(() => client.commitReceiptCorrection(saved.receipt.id, { id: "failed-storno", type: "cancellation", total: -39 }, receipts), "RECEIPT_CORRECTION_FAILED", "Geschlossene Transaktion");
+        client.closeDatabase();
+        assertDeepEqual(await client.readSettings(), settings, "Fehler verbrauchte Stornonummer");
+        assertDeepEqual(await client.readReceipts(), receipts, "Fehler hinterließ Korrektur oder Status");
+        const result = await client.commitReceiptCorrection(saved.receipt.id, { id: "retry-storno", type: "cancellation", total: -39 }, receipts);
+        assertEqual(result.receipt.totalCents, -saved.receipt.totalCents, "Vollstorno neutralisiert Original nicht");
+        assertEqual(result.receipt.taxTotalCents, -saved.receipt.taxTotalCents, "Vollstorno verliert Originalsteuer");
+        assertEqual(result.receipt.correctionSnapshot.refundStatus, "not-recorded", "Vollstorno behauptet Rückzahlung");
+      } },
+      { name: "COMPLIANCE-005: Maximale Korrekturtexte bleiben in PDF und Public Viewer vollständig", run: async () => {
+        for (const status of ["vat", "small-business"]) {
+          const client = context.makeClient(`compliance005-max-text-${status}`);
+          const settings = recordFixture(client.tenantId, "completed");
+          settings.taxSettings.status = status;
+          const tax = api.calculateReceiptTax(39000, status === "vat" ? 19 : 0, status);
+          const footer = "F".repeat(240);
+          const reason = "G".repeat(300);
+          const saved = await client.commitReceipt(receiptDraftFixture(`max-text-${status}`, {
+            items: [{ title: "Leistung", type: "service", quantity: 1, unitPrice: 390, originalUnitPrice: 390,
+              total: 390, originalTotal: 390, taxRate: tax.taxRate, netCents: tax.netCents, taxCents: tax.taxCents }],
+            total: 390, originalTotal: 390, netTotal: tax.netCents / 100, taxTotal: tax.taxCents / 100, taxGroups: [],
+            taxSnapshot: { status, notice: status === "small-business" ? "Gemäß § 19 UStG wird keine Umsatzsteuer berechnet." : "" },
+            invoiceSnapshot: { formatVersion: 1, audience: "consumer", kind: "invoice", serviceFrom: "2030-01-05", serviceTo: "2030-01-05", issuedOn: "2030-01-05" },
+            receiptTextSnapshot: { thankYouText: "Danke", footerText: footer }
+          }), settings, receiptsRecordFixture(client.tenantId));
+          const result = await client.commitReceiptCorrection(saved.receipt.id, { ...partial(`max-text-part-${status}`, 1000), reason }, saved.receiptsRecord);
+          const model = documentApi.createReceiptDocumentModel(result.receipt, documentOptions());
+          const before = clone(result.receipt);
+          const bundle = await publicDocumentApi.createPublicBundle(model, { baseUrl: "https://app.example.invalid/", qrService: qrApi });
+          const decoded = await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi });
+          assert(decoded.model.texts.footer.length > 700, "Test deckt die bisherige Textgrenze nicht ab");
+          assert(decoded.model.texts.footer.includes(reason), "Public Viewer kürzte den Korrekturgrund");
+          assert(decoded.model.texts.footer.includes(footer), "Public Viewer kürzte den gespeicherten Fußtext");
+          assert(decoded.model.texts.footer.includes("keine Rückzahlung"), "Rückzahlungsabgrenzung fehlt");
+          assert(decoded.model.texts.footer.includes("vollständige Rechnung"), "Hinweis auf vollständige Rechnung fehlt");
+          if (status === "small-business") assert(decoded.model.texts.footer.includes("§ 19"), "Kleinunternehmerhinweis fehlt");
+          const pdfBytes = await documentApi.createPdfBytes({ ...model, qr: bundle.model.qr });
+          const pdf = await globalThis.PDFLib.PDFDocument.load(pdfBytes);
+          const pdfText = visiblePdfText(pdf).replace(/\s/gu, "");
+          assert(pdfText.includes(reason), "PDF kürzte den Korrekturgrund");
+          assert(pdfText.includes(footer), "PDF kürzte den gespeicherten Fußtext");
+          assertThrows(() => publicDocumentApi.projectDocument({ ...model, texts: { ...model.texts, footer: "X".repeat(1201) } }), "PUBLIC_DOCUMENT_INVALID", "Korrekturtextgrenze wurde entfernt");
+          const legacy = documentApi.createReceiptDocumentModel(receiptDocumentFixture({ receiptTextSnapshot: { thankYouText: "Danke", footerText: "X".repeat(701) } }), documentOptions());
+          assertThrows(() => publicDocumentApi.projectDocument(legacy), "PUBLIC_DOCUMENT_INVALID", "Textgrenze unmarkierter Belege wurde erweitert");
+          assertDeepEqual(result.receipt, before, "Dokumentausgabe veränderte Korrektur");
+          assertDeepEqual((await client.readReceipts()).receipts.find(entry => entry.id === result.receipt.id), before, "Dokumentausgabe veränderte Persistenz");
+        }
+      } },
+      { name: "COMPLIANCE-005: Widersprüchliche Steuergruppen neuer Korrekturen stoppen Restore ohne Datenänderung", run: async () => {
+        const client = context.makeClient("compliance005-tax-groups");
+        await client.restoreTenantSnapshot(completeTenantSnapshotFixture(client.tenantId));
+        const items = [{ amount: 2000, rate: 19 }, { amount: 1900, rate: 7 }].map(({ amount, rate }) => {
+          const tax = api.calculateReceiptTax(amount, rate, "vat");
+          return { title: `Leistung ${rate}`, type: "service", quantity: 1, unitPrice: amount / 100, originalUnitPrice: amount / 100,
+            total: amount / 100, originalTotal: amount / 100, taxRate: rate, netCents: tax.netCents, taxCents: tax.taxCents };
+        });
+        const saved = await client.commitReceipt(receiptDraftFixture("tax-groups-source", {
+          items, netTotal: items.reduce((sum, item) => sum + item.netCents, 0) / 100,
+          taxTotal: items.reduce((sum, item) => sum + item.taxCents, 0) / 100, taxGroups: []
+        }), await client.readSettings(), await client.readReceipts());
+        const result = await client.commitReceiptCorrection(saved.receipt.id, { id: "tax-groups-full", type: "credit", isFull: true }, saved.receiptsRecord);
+        const snapshot = await client.exportTenantSnapshot();
+        client.validateTenantSnapshot(snapshot);
+        const mutations = [
+          ["Steuersatz", groups => { groups[0].rate = 9; }],
+          ["Netto", groups => { groups[0].netCents += 1; }],
+          ["Steuer", groups => { groups[0].taxCents -= 1; }],
+          ["Brutto", groups => { groups[0].grossCents -= 1; }],
+          ["Doppelte Gruppe", groups => { groups.push(clone(groups[0])); }],
+          ["Fehlende Gruppe", groups => { groups.pop(); }],
+          ["Zusätzliche Gruppe", groups => { groups.push({ rate: 0, netCents: 0, taxCents: 0, grossCents: 0 }); }],
+          ["Verschobene Steuer bei gleichen Gesamtsummen", groups => {
+            groups[0].taxCents -= 1; groups[0].netCents += 1;
+            groups[1].taxCents += 1; groups[1].netCents -= 1;
+          }]
+        ];
+        for (const [label, mutate] of mutations) {
+          const bad = clone(snapshot);
+          const correction = bad.stores.receipts.receipts.find(entry => entry.id === result.receipt.id);
+          mutate(correction.taxBreakdown);
+          correction.taxGroups = correction.taxBreakdown.map(group => ({ rate: group.rate, net: group.netCents / 100, tax: group.taxCents / 100, gross: group.grossCents / 100 }));
+          assertThrows(() => client.validateTenantSnapshot(bad), "CORRECTION_AMOUNT_INVALID", label);
+          await assertRejects(() => client.restoreTenantSnapshot(bad), "CORRECTION_AMOUNT_INVALID", `${label}: Restore`);
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, snapshot.stores, `${label}: Abgewiesener Restore veränderte Daten`);
+        }
+        await client.restoreTenantSnapshot(snapshot);
+        const restored = (await client.readReceipts()).receipts.find(entry => entry.id === result.receipt.id);
+        assertDeepEqual(restored.taxBreakdown, result.receipt.taxBreakdown, "Gültige Steuergruppen änderten sich bei Restore");
+        assertDeepEqual(documentApi.createReceiptDocumentModel(restored, documentOptions()).taxes.map(group => group.rate), [19, 7], "Dokument verlor Originalsteuersätze");
+        const legacy = clone(restored);
+        delete legacy.correctionSnapshot;
+        legacy.taxBreakdown[0].rate = 9;
+        legacy.taxGroups[0].rate = 9;
+        const oldRecord = { ...clone(snapshot.stores.receipts), receipts: [legacy] };
+        assertEqual(api.normalizeReceiptsRecord(oldRecord, oldRecord, client.tenantId).record.receipts[0].taxBreakdown[0].rate, 9, "Neue Prüfung deutet historischen Bestand um");
+      } },
+      { name: "COMPLIANCE-005: Korrekturen erfinden bei Abschluss, Reload und Restore keinen Zahlungszeitpunkt", run: async () => {
+        for (const paymentStatus of ["paid", "open"]) {
+          for (const kind of ["partial", "full", "cancellation"]) {
+            const client = context.makeClient(`compliance005-payment-time-${paymentStatus}-${kind}`);
+            await client.restoreTenantSnapshot(completeTenantSnapshotFixture(client.tenantId));
+            const saved = await client.commitReceipt(receiptDraftFixture(`payment-time-${paymentStatus}-${kind}`, paymentStatus === "open"
+              ? { paymentStatus, paymentMethod: null, payment: null, paymentRecordedAt: null, paymentEvents: [] } : {}), await client.readSettings(), await client.readReceipts());
+            const originalTimestamp = saved.receipt.paymentRecordedAt;
+            const request = kind === "partial" ? partial(`correction-payment-time-${paymentStatus}-partial`, 1000)
+              : { id: `correction-payment-time-${paymentStatus}-${kind}`, type: kind === "cancellation" ? "cancellation" : "credit", isFull: true };
+            const result = await client.commitReceiptCorrection(saved.receipt.id, request, saved.receiptsRecord);
+            assertEqual(result.receipt.paymentRecordedAt, null, "Korrektur erhielt erfundenen Zahlungszeitpunkt");
+            assertEqual(result.receipt.paymentEvents.length, 0, "Korrektur erhielt Zahlungsereignisse");
+            assertEqual(result.sourceReceipt.paymentRecordedAt, originalTimestamp, "Originalzahlungszeitpunkt verändert");
+            client.closeDatabase();
+            assertEqual((await client.readReceipts()).receipts.find(entry => entry.id === result.receipt.id).paymentRecordedAt, null, "Reload erfand Zahlungszeitpunkt");
+            const snapshot = await client.exportTenantSnapshot();
+            assertEqual(snapshot.stores.receipts.receipts.find(entry => entry.id === result.receipt.id).paymentRecordedAt, null, "Snapshot erfand Zahlungszeitpunkt");
+            const encrypted = await backupApi.encryptTenantSnapshot(snapshot, "Korrektur Zeitstempel Sicherung 2030");
+            await client.restoreTenantSnapshot(await backupApi.decryptTenantSnapshot(encrypted, "Korrektur Zeitstempel Sicherung 2030"));
+            const receipts = (await client.readReceipts()).receipts;
+            assertEqual(receipts.find(entry => entry.id === result.receipt.id).paymentRecordedAt, null, "Restore erfand Zahlungszeitpunkt");
+            assertEqual(receipts.find(entry => entry.id === saved.receipt.id).paymentRecordedAt, originalTimestamp, "Restore veränderte Originalzahlung");
+          }
+        }
+      } },
+      { name: "COMPLIANCE-005: Neue Korrektur bleibt in Backup, Restore, Dokument und CSV nachvollziehbar", run: async () => {
+        const client = context.makeClient("compliance005-snapshot");
+        await client.restoreTenantSnapshot(completeTenantSnapshotFixture(client.tenantId));
+        const saved = await client.commitReceipt(receiptDraftFixture("snapshot-correction-source"), await client.readSettings(), await client.readReceipts());
+        const result = await client.commitReceiptCorrection(saved.receipt.id, partial("snapshot-part", 1000), saved.receiptsRecord);
+        const snapshot = await client.exportTenantSnapshot();
+        const encrypted = await backupApi.encryptTenantSnapshot(snapshot, "Korrektur Sicherungskennwort 2030");
+        const decrypted = await backupApi.decryptTenantSnapshot(encrypted, "Korrektur Sicherungskennwort 2030");
+        assert(decrypted, "Verschlüsselte Sicherung fehlt");
+        await client.restoreTenantSnapshot(decrypted);
+        const restored = (await client.readReceipts()).receipts.find(entry => entry.id === result.receipt.id);
+        assertDeepEqual(restored.correctionSnapshot, result.receipt.correctionSnapshot, "Restore verlor Zuordnung");
+        const model = documentApi.createReceiptDocumentModel(restored, documentOptions());
+        assertEqual(model.kind.title, "Teilkorrektur", "Falscher Dokumenttitel");
+        assert(model.texts.footer.includes("keine Rückzahlung"), "Rückzahlungsabgrenzung fehlt");
+        const pdf = await documentApi.createPdfBytes(model);
+        assert(pdfHeader(pdf).startsWith("%PDF-1."), "Korrektur-PDF fehlt");
+        const bundle = await publicDocumentApi.createPublicBundle(model, { baseUrl: "https://app.example.invalid/", qrService: qrApi });
+        const decoded = await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi });
+        assertEqual(decoded.model.kind.title, "Teilkorrektur", "Public Viewer benennt Korrektur falsch");
+        assertEqual(decoded.model.paymentStatusLabel, "Rückzahlung nicht erfasst", "Public Viewer behauptet Auszahlung");
+        assert(!JSON.stringify(decoded).includes(restored.customerId), "Interne Kunden-ID im Public Viewer");
+        const projection = exportApi.createExportProjection(snapshot, {
+          exportType: "tax-advisor", periodType: "custom", dateFrom: "2030-01-01", dateTo: "2030-01-31", businessAreaId: "all"
+        });
+        const row = projection.receipts.find(entry => entry.receiptNumber === restored.number);
+        assertEqual(row.receiptType, "Teilkorrektur", "CSV-Belegart falsch");
+        assertEqual(row.paymentStatus, "Rückzahlung nicht erfasst", "CSV behauptet Auszahlung");
+        assert(!restored.paymentEvents.length, "Restore erfand Rückzahlung");
+        const forged = clone(await client.readReceipts());
+        forged.receipts.find(entry => entry.id === restored.id).correctionSnapshot.reason = "Nachträglich geändert";
+        await assertRejects(() => client.writeReceipts(forged), "CORRECTION_IMMUTABLE", "Bestätigte Korrektur geändert");
+        await assertRejects(async () => client.commitReceipt({ ...receiptDraftFixture("bypass-correction"), type: "credit" }, await client.readSettings(), await client.readReceipts()), "CORRECTION_IMMUTABLE", "Normaler Abschluss umgeht Korrekturpfad");
+      } },
+      ...[320, 390].map(width => ({ name: `COMPLIANCE-005: Positionskorrektur, Restforderung und Zahlung im Browser bei ${width}px`, run: async () => {
+        const client = context.makeClient(`compliance005-ui-${width}`);
+        await client.restoreTenantSnapshot(completeTenantSnapshotFixture(client.tenantId));
+        const items = [{ amount: 2000, rate: 19 }, { amount: 1900, rate: 7 }].map(({ amount, rate }) => {
+          const tax = api.calculateReceiptTax(amount, rate, "vat");
+          return { title: "Ursprüngliche Leistung mit einer längeren Bezeichnung ".repeat(3), quantity: 1,
+            unitPrice: amount / 100, originalUnitPrice: amount / 100, originalTotal: amount / 100,
+            total: amount / 100, taxRate: rate, netCents: tax.netCents, taxCents: tax.taxCents };
+        });
+        const saved = await client.commitReceipt(receiptDraftFixture(`ui-correction-${width}`, {
+          paymentStatus: "open", payment: null, paymentMethod: null, paymentEvents: [], items,
+          netTotal: items.reduce((sum, item) => sum + item.netCents, 0) / 100,
+          taxTotal: items.reduce((sum, item) => sum + item.taxCents, 0) / 100, taxGroups: []
+        }), await client.readSettings(), await client.readReceipts());
+        const index = await fetch("../index.html", { cache: "no-store" }).then(response => response.text());
+        const frame = document.createElement("iframe");
+        frame.title = `COMPLIANCE-005 ${width}px`;
+        frame.style.cssText = `position:fixed;left:-2000px;top:0;width:${width}px;height:807px;border:0`;
+        const wait = async predicate => {
+          for (let attempt = 0; attempt < 160; attempt += 1) {
+            if (await predicate()) return;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error(`Korrektur-UI wurde nicht bereit: ${predicate}`);
+        };
+        setIsolatedAppFrame(frame, isolatedAppMarkup(index, client, `receipt/${saved.receipt.id}`, context.databaseName));
+        document.body.append(frame);
+        const failures = [];
+        try {
+          const doc = () => frame.contentDocument;
+          const noOverflow = () => assert(doc().documentElement.scrollWidth <= frame.contentWindow.innerWidth, `Überlauf bei ${width}px`);
+          await wait(() => doc()?.querySelector('[data-route="receipt-credit"]'));
+          doc().querySelector('[data-route="receipt-credit"]').click();
+          await wait(() => doc()?.querySelector('[data-credit-mode="partial"]'));
+          doc().querySelector('[data-credit-mode="partial"]').click();
+          await wait(() => doc()?.querySelector('#creditForm'));
+          assertEqual(doc().querySelector('[name="creditPosition"]').options.length, 2, "Ursprungsposition fehlt");
+          const select = doc().querySelector('[name="creditPosition"]');
+          select.value = "2";
+          select.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true }));
+          assertEqual(doc().querySelector('[name="creditAmount"]').max, "19", "Positionswechsel aktualisiert Restgrenze nicht");
+          doc().querySelector('[name="creditText"]').value = "Positionspreis korrigiert";
+          doc().querySelector('[name="creditAmount"]').value = "10";
+          noOverflow();
+          doc().querySelector('#creditForm').requestSubmit();
+          await wait(() => doc()?.querySelector('.receipt-detail-page') && doc().body.textContent.includes("Forderung gemindert"));
+          const correction = (await client.readReceipts()).receipts.find(entry => entry.correctionSnapshot?.originalReceiptId === saved.receipt.id);
+          assertEqual(correction.positions[0].sourcePosition, 2, "UI korrigierte falsche Position");
+          assertEqual(correction.positions[0].taxRate, 7, "UI änderte Originalsteuersatz");
+          noOverflow();
+          frame.contentWindow.location.hash = `#/receipt/${saved.receipt.id}`;
+          await wait(() => doc()?.querySelector('[data-record-payment]'));
+          assert(!doc().querySelector('[data-action="cancel-receipt"]'), "Vollstorno nach Teilkorrektur angeboten");
+          assert(doc().body.textContent.includes("29,00"), "Restforderung fehlt");
+          doc().querySelector('[data-record-payment]').click();
+          await wait(() => doc()?.querySelector('[data-payment-capture-method]'));
+          assert(doc().querySelector('.payment-capture-sheet').textContent.includes("29,00"), "Zahlungsdialog zeigt Originalbetrag");
+          noOverflow();
+          doc().querySelector('[data-payment-capture-method="cash"]').click();
+          await wait(async () => (await client.readReceipts()).receipts.find(entry => entry.id === saved.receipt.id).paymentStatus === "paid");
+          assertEqual((await client.readReceipts()).receipts.find(entry => entry.id === saved.receipt.id).paymentEvents.at(-1).amountCents, 2900, "UI verbuchte Originalbetrag");
+        } catch (error) { failures.push(error); }
+        finally {
+          try { assertDeepEqual(frame.contentWindow?.FRECKA_PRESCRIPTION_UI_ERRORS || [], [], "Korrektur-UI-Laufzeitfehler"); } catch (error) { failures.push(error); }
+          try { frame.contentWindow?.FRECKA_PERSISTENCE?.closeDatabase(); } catch (error) { failures.push(error); }
+          frame.remove();
+        }
+        if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join("; "));
+      } })),
+      { name: "COMPLIANCE-005: Historische freie Korrektur wird nicht umgedeutet; alte Gutscheinpfade bleiben gesperrt", run: async () => {
+        const { client, saved } = await origin("legacy");
+        const historical = clone(saved.receiptsRecord);
+        const old = clone(saved.receipt);
+        Object.assign(old, { id: "old-free-credit", number: "GS-2030-009999", receiptNumber: "GS-2030-009999", type: "credit", receiptType: "credit",
+          total: -10, totalCents: -1000, references: { originalReceiptId: saved.receipt.id, originalReceiptNumber: saved.receipt.number } });
+        historical.receipts.push(old);
+        await client.writeReceipts(historical);
+        const before = await client.readReceipts();
+        await assertRejects(() => client.commitReceiptCorrection(saved.receipt.id, partial("legacy-next", 100), before), "CORRECTION_HISTORY_UNSUPPORTED", "Historische Kulanz automatisch verteilt");
+        assertDeepEqual(await client.readReceipts(), before, "Historische Daten verändert");
+        const voucherRecord = clone(before);
+        voucherRecord.receipts.find(entry => entry.id === saved.receipt.id).receiptKind = "voucher-sale";
+        await client.writeReceipts(voucherRecord);
+        await assertRejects(() => client.commitReceiptCorrection(saved.receipt.id, { id: "legacy-voucher-cancel", type: "cancellation", total: -39 }, voucherRecord), "VOUCHER_CORRECTION_NOT_READY", "Historischer Gutschein generisch storniert");
+      } }
+    ];
+  }
+
   function buildTests(context) {
     const cryptoPassphrase = "Sehr sicherer Backup Testsatz 2030";
     const wrongCryptoPassphrase = "Ganz andere sichere Passphrase";
@@ -6298,6 +6660,7 @@
       return encryptedFixturePromise;
     };
     return [
+      ...buildNormalCorrectionTests(context),
       ...buildOnboardingTests(context),
       ...buildMultiCompanyTests(context),
       ...buildMultiCompanyNumberingTests(context),
@@ -9051,6 +9414,7 @@
           const credit = await creditClient.commitReceiptCorrection(creditSource.receipt.id, {
             id: "fresh-credit",
             type: "credit",
+            reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }],
             total: -10,
             items: [{ title: "Gutschrift", quantity: 1, unitPrice: -10, total: -10 }],
             completedAt: new Date().toISOString(),
@@ -9843,6 +10207,7 @@
           const original = await persistence.commitReceipt(receiptDraftFixture("receipt-credit-source"), settings, seed);
           const partial = await persistence.commitReceiptCorrection(original.receipt.id, {
             id: "credit-partial", type: "credit", total: -10, items: [{ title: "Kulanz", quantity: 1, unitPrice: -10, total: -10 }],
+            reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }],
             completedAt: "2030-01-06T10:00:00.000Z", sourceActivityDate: "06.01.2030 · 11:00", isFull: false
           }, original.receiptsRecord);
           assert(partial.receipt.number.startsWith("GS-2030-"), "Gutschriftsnummer besitzt das falsche Format");

@@ -2207,6 +2207,64 @@
     }));
   }
 
+  // Corrections use immutable source positions, never the current catalogue or tax settings.
+  function receiptCorrectionAvailability(source, receipts = []) {
+    const fail = () => { throw new PersistenceError("CORRECTION_HISTORY_UNSUPPORTED", "Die Positionen oder bisherigen Korrekturen sind nicht eindeutig zuordenbar. Eine weitere Korrektur ist nicht möglich."); };
+    const related = receipts.filter(entry => entry.companyId === source.companyId
+      && ["credit", "cancellation"].includes(entry.receiptType || entry.type)
+      && ((entry.references?.originalReceiptId || entry.referenceId)
+        ? (entry.references?.originalReceiptId || entry.referenceId) === source.id
+        : (entry.references?.originalReceiptNumber || entry.reference) === source.number));
+    const positions = (source.positions || source.items || []).map((position, index) => {
+      const grossCents = centsFrom(position.totalCents, position.total);
+      const netCents = centsFrom(position.netCents, position.netTotal);
+      const taxCents = centsFrom(position.taxCents, position.taxAmount);
+      if (![grossCents, netCents, taxCents].every(Number.isSafeInteger) || grossCents < 0 || netCents < 0 || taxCents < 0
+        || netCents + taxCents !== grossCents) fail();
+      return { sourcePosition: index + 1, position, grossCents, netCents, taxCents, correctedGrossCents: 0, correctedTaxCents: 0 };
+    });
+    if (!positions.length || positions.reduce((sum, entry) => sum + entry.grossCents, 0) !== centsFrom(source.totalCents, source.total)
+      || positions.reduce((sum, entry) => sum + entry.netCents, 0) !== centsFrom(source.netTotalCents, source.netTotal)
+      || positions.reduce((sum, entry) => sum + entry.taxCents, 0) !== centsFrom(source.taxTotalCents, source.taxTotal)) fail();
+    for (const correction of related) {
+      const snapshot = correction.correctionSnapshot;
+      if (snapshot?.formatVersion !== 1 || snapshot.originalReceiptId !== source.id || !Array.isArray(snapshot.allocations)) fail();
+      let gross = 0, net = 0, tax = 0;
+      const seen = new Set();
+      for (const allocation of snapshot.allocations) {
+        const entry = positions[allocation.sourcePosition - 1];
+        const correctedPosition = (correction.positions || correction.items || []).find(position => position.sourcePosition === allocation.sourcePosition);
+        if (!entry || seen.has(allocation.sourcePosition) || ![allocation.grossCents, allocation.netCents, allocation.taxCents].every(Number.isSafeInteger)
+          || allocation.grossCents <= 0 || allocation.netCents < 0 || allocation.taxCents < 0
+          || allocation.netCents + allocation.taxCents !== allocation.grossCents
+          || !correctedPosition || correctedPosition.taxRate !== entry.position.taxRate) fail();
+        seen.add(allocation.sourcePosition);
+        entry.correctedGrossCents += allocation.grossCents;
+        entry.correctedTaxCents += allocation.taxCents;
+        gross += allocation.grossCents; net += allocation.netCents; tax += allocation.taxCents;
+      }
+      if (gross !== snapshot.amountCents || net !== snapshot.netCents || tax !== snapshot.taxCents
+        || -gross !== correction.totalCents || -net !== correction.netTotalCents || -tax !== correction.taxTotalCents) fail();
+    }
+    positions.forEach(entry => {
+      if (entry.correctedGrossCents > entry.grossCents || entry.correctedTaxCents > entry.taxCents
+        || entry.correctedTaxCents !== (entry.grossCents ? Math.round(entry.taxCents * (entry.correctedGrossCents / entry.grossCents)) : 0)) fail();
+      entry.remainingCents = entry.grossCents - entry.correctedGrossCents;
+    });
+    return { positions, related, remainingCents: positions.reduce((sum, entry) => sum + entry.remainingCents, 0) };
+  }
+
+  function receiptOutstandingCents(source, receipts = []) {
+    if ((source.receiptType || source.type) !== "receipt" || source.paymentStatus !== "open" || ["cancelled", "credited"].includes(source.status)) return 0;
+    const corrected = receipts.filter(entry => entry.companyId === source.companyId
+      && ["credit", "cancellation"].includes(entry.receiptType || entry.type)
+      && ((entry.references?.originalReceiptId || entry.referenceId)
+        ? (entry.references?.originalReceiptId || entry.referenceId) === source.id
+        : (entry.references?.originalReceiptNumber || entry.reference) === source.number))
+      .reduce((sum, entry) => sum + Math.abs(centsFrom(entry.totalCents, entry.total)), 0);
+    return Math.max(0, centsFrom(source.totalCents, source.total) - corrected);
+  }
+
   function normalizeReceiptEntry(receipt, fallbackTimestamp = epochIso) {
     if (!isPlainObject(receipt)) return null;
     const number = trimmedString(receipt.receiptNumber, trimmedString(receipt.number));
@@ -2342,7 +2400,8 @@
       paymentStatus: receipt.paymentStatus === "open" ? "open" : "paid",
       paymentMethod: nullableStringId(receipt.paymentMethod) || nullableStringId(receipt.payment),
       payment: nullableStringId(receipt.paymentMethod) || nullableStringId(receipt.payment),
-      paymentRecordedAt: receipt.paymentStatus === "open" ? null : stableIso(receipt.paymentRecordedAt, completedAt),
+      paymentRecordedAt: receipt.correctionSnapshot !== undefined || receipt.paymentStatus === "open"
+        ? null : stableIso(receipt.paymentRecordedAt, completedAt),
       paymentEvents,
       activities,
       activity: activities,
@@ -2365,6 +2424,46 @@
     receiptForbiddenKeys.forEach(key => { delete normalized[key]; });
     if (normalized.voucherSaleTaxSnapshot !== undefined) validateVoucherSaleTaxReceipt(normalized);
     if (normalized.voucherRedemptionTaxSnapshot !== undefined) validateVoucherRedemptionTaxReceipt(normalized);
+    if (normalized.correctionSnapshot !== undefined) {
+      const marker = normalized.correctionSnapshot;
+      const invalid = () => { throw new PersistenceError("CORRECTION_AMOUNT_INVALID", "Der gespeicherte Korrekturkontext ist widersprüchlich."); };
+      if (!isPlainObject(marker) || marker.formatVersion !== 1 || !["credit", "cancellation"].includes(receiptType)
+        || marker.originalReceiptId !== originalReceiptId || !["full", "partial"].includes(marker.kind)
+        || !trimmedString(marker.reason) || marker.reason.length > 300
+        || !["not-recorded", "not-applicable"].includes(marker.refundStatus)
+        || !Array.isArray(marker.allocations) || marker.allocations.length !== positions.length || !positions.length) invalid();
+      const seen = new Set();
+      marker.allocations.forEach((entry, index) => {
+        const position = positions[index];
+        if (!Number.isInteger(entry.sourcePosition) || entry.sourcePosition < 1 || seen.has(entry.sourcePosition)
+          || ![entry.grossCents, entry.netCents, entry.taxCents].every(Number.isSafeInteger)
+          || entry.grossCents <= 0 || entry.netCents < 0 || entry.taxCents < 0 || entry.netCents + entry.taxCents !== entry.grossCents
+          || position.sourcePosition !== entry.sourcePosition || position.totalCents !== -entry.grossCents
+          || position.netCents !== -entry.netCents || position.taxCents !== -entry.taxCents) invalid();
+        seen.add(entry.sourcePosition);
+      });
+      if (marker.amountCents !== -totalCents || marker.netCents !== -netTotalCents || marker.taxCents !== -taxTotalCents
+        || positionsTotalCents !== totalCents || positionsNetCents !== netTotalCents || positionsTaxCents !== taxTotalCents
+        || paymentEvents.length) invalid();
+      // Check stored groups against allocated source shares, not a fresh tax
+      // calculation: cumulative partial corrections may legitimately round by a cent.
+      const expectedGroups = new Map();
+      positions.forEach(position => {
+        const group = expectedGroups.get(position.taxRate) || { netCents: 0, taxCents: 0, grossCents: 0 };
+        group.netCents += position.netCents;
+        group.taxCents += position.taxCents;
+        group.grossCents += position.totalCents;
+        expectedGroups.set(position.taxRate, group);
+      });
+      if (taxBreakdown.length !== expectedGroups.size) invalid();
+      const groupRates = new Set();
+      taxBreakdown.forEach(group => {
+        const expected = expectedGroups.get(group.rate);
+        if (!expected || groupRates.has(group.rate) || group.netCents !== expected.netCents
+          || group.taxCents !== expected.taxCents || group.grossCents !== expected.grossCents) invalid();
+        groupRates.add(group.rate);
+      });
+    }
     return cloneSafe(normalized);
   }
 
@@ -4392,6 +4491,12 @@
       );
       if (source && source.companyId !== receipt.companyId) {
         throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Ein Korrekturbeleg gehört nicht zum Unternehmensprofil des Ursprungsbelegs.");
+      }
+      if (receipt.correctionSnapshot !== undefined) {
+        if (!source || (source.receiptType || source.type) !== "receipt") {
+          throw new PersistenceError("CORRECTION_HISTORY_UNSUPPORTED", "Der Ursprungsbeleg einer Rechnungskorrektur fehlt.");
+        }
+        receiptCorrectionAvailability(source, receipts);
       }
     });
     (records.vouchers?.vouchers || []).forEach(voucher => {
@@ -6527,8 +6632,18 @@
                   throw new PersistenceError("UNSUPPORTED_FORMAT", "Für diese ältere Belegformatversion ist noch keine Migration verfügbar.");
                 }
                 writtenRecord = normalizeReceiptsRecord(requestedSnapshot, requestedSnapshot, tenantId).record;
+                if (existing?.receipts?.some(previous => previous.correctionSnapshot !== undefined
+                  && !writtenRecord.receipts.some(receipt => receipt.id === previous.id))) {
+                  throw new PersistenceError("CORRECTION_IMMUTABLE", "Bestätigte Rechnungskorrekturen dürfen nicht entfernt werden.");
+                }
                 writtenRecord.receipts.forEach(receipt => {
                   const previous = existing?.receipts?.find(entry => entry.id === receipt.id);
+                  if (previous?.correctionSnapshot !== undefined && !sameSerializableValue(previous, receipt)) {
+                    throw new PersistenceError("CORRECTION_IMMUTABLE", "Bestätigte Rechnungskorrekturen dürfen nicht verändert werden.");
+                  }
+                  if (!previous && receipt.correctionSnapshot !== undefined) {
+                    throw new PersistenceError("CORRECTION_IMMUTABLE", "Neue Korrekturen müssen über den Korrekturabschluss gespeichert werden.");
+                  }
                   if (previous?.voucherRedemptionTaxSnapshot !== undefined
                     && !sameSerializableValue(previous.voucherRedemptionTaxSnapshot, receipt.voucherRedemptionTaxSnapshot)) {
                     throw new PersistenceError("VOUCHER_REDEMPTION_TAX_CONFLICT", "Der historische Steuerkontext einer Gutscheineinlösung darf nicht verändert oder entfernt werden.");
@@ -6903,6 +7018,9 @@
       const existingById = currentReceipts.receipts.find(receipt => receipt.id === draft.id);
       if (existingById) {
         return { created: false, receipt: existingById, receiptsRecord: currentReceipts, settingsRecord: mergedSettings };
+      }
+      if (draft.correctionSnapshot !== undefined || ["credit", "cancellation"].includes(draft.receiptType || draft.type)) {
+        throw new PersistenceError("CORRECTION_IMMUTABLE", "Korrekturen müssen über den Korrekturabschluss gespeichert werden.");
       }
       if (!redemption && draft.voucherPayment != null) {
         throw new PersistenceError("VOUCHER_REDEMPTION_TAX_CONFLICT", "Eine Gutscheinzahlung muss über den atomaren Gutscheinabschluss gespeichert werden. Es wurde kein Beleg abgeschlossen.");
@@ -7694,7 +7812,11 @@
         }
         if (receipt.paymentStatus !== "open") return { changed: false, receipt, recorded: false };
         const recordedAt = stableIso(payment.recordedAt, new Date().toISOString());
-        const amountCents = centsFrom(payment.amountCents, payment.amount ?? receipt.total);
+        const outstandingCents = receiptOutstandingCents(receipt, record.receipts);
+        const amountCents = centsFrom(payment.amountCents, payment.amount ?? outstandingCents / 100);
+        if (outstandingCents <= 0 || amountCents !== outstandingCents) {
+          throw new PersistenceError("RECEIPT_NOT_PAYABLE", "Bitte ausschließlich die noch offene Forderung als Zahlung erfassen.");
+        }
         const paymentMethod = trimmedString(payment.paymentMethod);
         if (!paymentMethod) throw new PersistenceError("INVALID_DATA", "Bitte eine gültige Zahlungsart auswählen.");
         const profile = companyProfileById(settings, receipt.companyId);
@@ -7767,7 +7889,7 @@
         if (!source || source.receiptType !== "receipt") {
           throw new PersistenceError("RECEIPT_NOT_FOUND", "Der Ursprungsbeleg wurde nicht gefunden.");
         }
-        if (source.voucherSaleTaxSnapshot || source.voucherRedemptionTaxSnapshot) throw new PersistenceError("VOUCHER_CORRECTION_NOT_READY", "Für diesen Gutscheinvorgang ist der besondere Korrekturablauf noch nicht freigegeben.");
+        if (source.receiptKind === "voucher-sale" || source.voucherPayment || source.voucherReference || source.voucherSaleTaxSnapshot || source.voucherRedemptionTaxSnapshot) throw new PersistenceError("VOUCHER_CORRECTION_NOT_READY", "Für diesen Gutscheinvorgang ist der besondere Korrekturablauf noch nicht freigegeben.");
         assertCompanyProductive(settings, source.companyId, appBuild);
         if (nullableStringId(draft.companyId) && draft.companyId !== source.companyId) {
           throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Der Korrekturbeleg gehört nicht zum Unternehmensprofil des Ursprungsbelegs.");
@@ -7796,11 +7918,59 @@
           throw new PersistenceError("RECEIPT_NOT_CORRECTABLE", "Für diesen Beleg ist keine weitere Korrektur möglich.");
         }
 
+        const available = receiptCorrectionAvailability(source, record.receipts);
+        if (draft.type === "cancellation" && available.related.length) {
+          throw new PersistenceError("RECEIPT_NOT_CORRECTABLE", "Nach einer Teilkorrektur kann nur der verbleibende Rest korrigiert werden.");
+        }
+        const full = draft.type === "cancellation" || draft.isFull === true;
+        const selections = full ? available.positions.filter(entry => entry.remainingCents > 0)
+          .map(entry => ({ sourcePosition: entry.sourcePosition, amountCents: entry.remainingCents })) : draft.correctionPositions;
+        const invalid = () => { throw new PersistenceError("CORRECTION_AMOUNT_INVALID", "Bitte gültige Ursprungspositionen und einen Betrag innerhalb des verbleibenden Positionswerts wählen."); };
+        if (!Array.isArray(selections) || !selections.length) invalid();
+        const seen = new Set();
+        const allocations = selections.map(selection => {
+          const entry = available.positions[selection.sourcePosition - 1];
+          const amount = selection.amountCents;
+          if (!Number.isInteger(selection.sourcePosition) || !entry || seen.has(selection.sourcePosition)
+            || !Number.isSafeInteger(amount) || amount <= 0 || amount > entry.remainingCents) invalid();
+          seen.add(selection.sourcePosition);
+          // Cumulative rounding consumes the original tax exactly on the last cent.
+          const taxCents = Math.round(entry.taxCents * ((entry.correctedGrossCents + amount) / entry.grossCents)) - entry.correctedTaxCents;
+          if (taxCents < 0 || taxCents > amount) invalid();
+          return { sourcePosition: selection.sourcePosition, grossCents: amount, netCents: amount - taxCents, taxCents };
+        });
+        const total = allocations.reduce((sum, entry) => sum + entry.grossCents, 0);
+        if (!Number.isSafeInteger(total) || total <= 0 || (draft.totalCents !== undefined || draft.total !== undefined)
+          && Math.abs(centsFrom(draft.totalCents, draft.total)) !== total) invalid();
+        const correctionSnapshot = {
+          formatVersion: 1, originalReceiptId: source.id, kind: full ? "full" : "partial",
+          reason: trimmedString(draft.reason, full ? "Vollständige Korrektur des Restbetrags" : ""),
+          amountCents: total, netCents: allocations.reduce((sum, entry) => sum + entry.netCents, 0),
+          taxCents: allocations.reduce((sum, entry) => sum + entry.taxCents, 0), allocations,
+          refundStatus: source.paymentStatus === "paid" ? "not-recorded" : "not-applicable"
+        };
+        if (!correctionSnapshot.reason || correctionSnapshot.reason.length > 300 || /[\u0000-\u001f\u007f]/u.test(correctionSnapshot.reason)) invalid();
+        const positions = allocations.map(allocation => {
+          const original = available.positions[allocation.sourcePosition - 1].position;
+          return normalizeReceiptPosition({ ...original, sourcePosition: allocation.sourcePosition, quantity: 1,
+            unitPriceCents: -allocation.grossCents, originalUnitPriceCents: -allocation.grossCents,
+            totalCents: -allocation.grossCents, originalTotalCents: -allocation.grossCents,
+            discountCents: 0, discountLabel: "", netCents: -allocation.netCents, taxCents: -allocation.taxCents });
+        });
         const completedAt = stableIso(draft.completedAt, new Date().toISOString());
         const allocated = allocateReceiptNumber(settings, source.companyId, draft.type, completedAt, record, draft.date);
-        const amountCents = -Math.abs(centsFrom(draft.totalCents, draft.total));
+        const amountCents = -total;
         const correction = normalizeReceiptEntry({
-          ...draft,
+          id: draft.id,
+          date: stringValue(draft.date), time: stringValue(draft.time), sortKey: completedAt,
+          isFull: full,
+          activities: [{ label: draft.type === "cancellation" ? "Stornobeleg erstellt" : full ? "Rechnungskorrektur erstellt" : "Teilkorrektur erstellt",
+            date: stringValue(draft.sourceActivityDate), occurredAt: completedAt }],
+          correctionSnapshot,
+          positions, items: positions, taxBreakdown: [], taxGroups: [],
+          subtotalCents: amountCents, originalTotal: amountCents / 100, discountCents: 0, discountTotal: 0,
+          netTotalCents: -correctionSnapshot.netCents, netTotal: -correctionSnapshot.netCents / 100,
+          taxTotalCents: -correctionSnapshot.taxCents, taxTotal: -correctionSnapshot.taxCents / 100,
           companyId: source.companyId,
           number: allocated.number,
           receiptNumber: allocated.number,
@@ -7828,10 +7998,10 @@
           invoiceSnapshot: cloneSafe(source.invoiceSnapshot || null),
           receiptTextSnapshot: cloneSafe(source.receiptTextSnapshot || null),
           paymentStatus: source.paymentStatus,
-          paymentMethod: source.paymentMethod,
-          payment: source.paymentMethod,
-          paymentRecordedAt: source.paymentRecordedAt,
-          paymentEvents: source.paymentEvents,
+          paymentMethod: null,
+          payment: null,
+          paymentRecordedAt: null,
+          paymentEvents: [],
           totalCents: amountCents,
           total: amountCents / 100,
           createdAt: completedAt,
@@ -7853,7 +8023,7 @@
         source.activities.push({
           label: draft.type === "cancellation"
             ? `Storniert durch ${correction.number}`
-            : draft.isFull ? "Gesamtgutschrift erstellt" : `Teilgutschrift ${Math.abs(amountCents / 100).toFixed(2).replace(".", ",")} €`,
+            : full ? "Rechnungskorrektur erstellt" : `Teilkorrektur ${Math.abs(amountCents / 100).toFixed(2).replace(".", ",")} €`,
           date: stringValue(draft.sourceActivityDate),
           occurredAt: completedAt
         });
@@ -8340,6 +8510,8 @@
     calculateReceiptTax,
     prepareB2cInvoice,
     normalizeReceiptsRecord,
+    receiptCorrectionAvailability,
+    receiptOutstandingCents,
     snapshotVouchers,
     normalizeVouchersRecord,
     validateVoucherReceiptInvariant,

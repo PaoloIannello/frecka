@@ -4,6 +4,10 @@
 **Public-Format:** `FPD`, Version `1`
 **Persistenz:** keine; der Viewer liest ausschließlich das URL-Fragment
 
+COMPLIANCE-005 ergänzt innerhalb derselben begrenzten Whitelist ausschließlich Darstellungswerte für neue normale Korrekturen: Belegart-Code 4 für Rechnungskorrektur und 5 für Teilkorrektur, Zahlungsstatus 2 für „Rückzahlung nicht erfasst“ und 3 für „Forderung gemindert“. Die Zahlungswerte sind nur bei Korrekturarten zulässig. Die bisherigen Codes und historischen Links behalten ihre Bedeutung. Neue Korrekturlinks benötigen den entsprechend aktualisierten Viewer; ältere Viewer verstehen diese zusätzlichen Werte nicht. Ursprungsbelegnummer, Korrekturgrund und Rückzahlungsabgrenzung verwenden die vorhandenen begrenzten Textfelder. Es werden keine internen Positionszuordnungen, IDs, Zahlungsereignisse oder zusätzlichen privaten Daten übertragen. Die bereits bestehenden Datenschutzgrenzen bleiben erhalten.
+
+Nur bei den neuen gekennzeichneten Korrekturen darf der öffentliche Fußtext bis zu 1.200 statt 700 Zeichen enthalten. Die zusätzliche Reserve umfasst den bis zu 300 Zeichen langen Korrekturgrund, die Ursprungsnummer und die Rückzahlungsabgrenzung zusätzlich zum bisherigen Fußtext einschließlich Rechnungshinweis. PDF und Public Viewer behalten diese Texte ungekürzt. Für unmarkierte Belege bleibt die 700-Zeichen-Grenze bestehen. Gesamtgrenzen für Rohdaten, komprimierte Transportdaten, URL-Länge und QR-Version bleiben unverändert; die gezielte Textreserve ist keine Aufhebung der physischen QR-Größenbegrenzung.
+
 ## Ziel und Systemgrenze
 
 QR-002 ergänzt die lokalen Verwaltungs-Deep-Links um einen geräteübergreifenden Kundenlink. Ein zweites Gerät kann damit einen Beleg oder Gutschein anzeigen, ohne den Datensatz in seiner IndexedDB zu besitzen. FRECKA betreibt dafür weder eine zentrale Belegdatenbank noch eine serverseitige Auflösung.

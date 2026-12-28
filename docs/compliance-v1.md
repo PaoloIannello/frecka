@@ -1,5 +1,20 @@
 # FRECKA V1.0 – Betriebsmodell und TSE-Abgrenzung
 
+## COMPLIANCE-005 – normale Rechnungskorrekturen (lokaler Folgestand)
+
+Die freigegebenen V1-Regeln sind zunächst ausschließlich für normale Belege umgesetzt:
+
+- Neue Dokumente heißen **Rechnungskorrektur** beziehungsweise **Teilkorrektur**. Historische Gutschriften, interne Typen und bestehende ST-/GS-Nummernkreise bleiben erhalten.
+- Eine Teilkorrektur wählt eine Ursprungsposition und einen positiven Bruttobetrag innerhalb ihres verbleibenden Werts. Weitere Positionen können anschließend separat korrigiert werden. Freie, steuerlich nicht zugeordnete Kulanzpositionen werden nicht mehr erzeugt.
+- Netto, Steuer und Brutto stammen aus dem unveränderlichen Ursprungsbeleg. Kumulative Cent-Rundung verbraucht beim letzten Rest exakt die ursprünglichen Steueranteile, auch bei gemischten Steuersätzen, Rabatten oder Kleinunternehmerbelegen. Heutige Steuereinstellungen werden nicht nachträglich angewendet.
+- Vollstorno ist nur vor der ersten Korrektur möglich. Danach ist ausschließlich die Korrektur verbleibender Positionswerte erlaubt. Überkorrekturen und konkurrierende Überschreitungen werden im atomaren Schreibpfad vor dem Nummernverbrauch abgelehnt.
+- Bestätigte Korrekturen mindern die offene Forderung. Eine nachträgliche Zahlung darf nur die noch offene Forderung vollständig ausgleichen. Ursprüngliche Belegbeträge werden nicht überschrieben.
+- Bei bereits bezahlten Belegen lautet die Abgrenzung **Rückzahlung nicht erfasst**. Eine Korrektur kopiert keine ursprünglichen Zahlungsereignisse und bestätigt keine Auszahlung. Rückzahlungen werden in diesem Block weder ausgeführt noch als Geschäftsvorgang ergänzt. Der Korrekturbeleg allein bestätigt deshalb auch keine abschließende steuerliche Behandlung eines tatsächlichen Rückzahlungsfalls.
+- Fehlt historischen Korrekturen eine verlässliche Positionszuordnung, bleibt ihr Bestand unverändert. Weitere Korrekturen dieses Ursprungs werden mit verständlicher Meldung gesperrt, statt alte Beträge automatisch zu verteilen.
+- Gutscheinverkäufe und Gutscheineinlösungen bleiben im normalen Korrekturpfad gesperrt, einschließlich historischer Vorgänge mit vorhandener Gutscheinkennzeichnung. Besondere Gutschein-Korrekturen bleiben ein eigener Folgeblock.
+
+Quelle für PDF, lokale Ansicht, Public Viewer und CSV ist derselbe gespeicherte Korrekturkontext. Keine Datenmigration, keine Schemaänderung und keine Gesamt-, Release- oder Produktivfreigabe. Ein unabhängiger Diff-Audit und reale Geräteabnahmen stehen noch aus.
+
 **Stand:** 8. September 2026  
 **Block:** COMPLIANCE-002  
 **Status:** Verbindliche Produktentscheidung für das nachfolgend beschriebene V1.0-Betriebsmodell
