@@ -155,7 +155,7 @@
     return [
       trimmed(model.number),
       model.correctionKind && model.kind?.code === "credit" ? (model.correctionKind === "partial" ? 5 : 4) : receiptKindCodes[trimmed(model.kind?.code)],
-      model.correctionKind ? (model.paymentStatusLabel === "Rückzahlung nicht erfasst" ? 2 : 3) : model.paymentStatus === "open" ? 1 : 0,
+      model.correctionKind === "voucher-sale-cancellation" ? 4 : model.correctionKind ? (model.paymentStatusLabel === "Rückzahlung nicht erfasst" ? 2 : 3) : model.paymentStatus === "open" ? 1 : 0,
       paymentMethodProjection(model.paymentMethod),
       compactDateTime(model.dateTime),
       issuerProjection(model.issuer),
@@ -283,7 +283,8 @@
     const number = stringField(fields[0], "Belegnummer", 80);
     const kindIndex = integerField(fields[1], "Belegart", { minimum: 0, maximum: receiptKinds.length - 1 });
     const kind = receiptKinds[kindIndex];
-    const correctionPayment = kindIndex >= 3 && [2, 3].includes(fields[2]);
+    const confirmedRefund = kindIndex === 3 && fields[2] === 4;
+    const correctionPayment = kindIndex >= 3 && [2, 3].includes(fields[2]) || confirmedRefund;
     const positionsInput = arrayField(fields[8], "Positionen");
     if (!positionsInput.length || positionsInput.length > MAX_POSITIONS) {
       throw publicError("PUBLIC_DOCUMENT_INVALID", "Die Anzahl der Positionen im digitalen Dokument ist ungültig.");
@@ -332,12 +333,13 @@
       number,
       filename: `FRECKA-Beleg-${safeFilenamePart(number)}.pdf`,
       kind: {
-        ...kind
+        ...kind,
+        ...(confirmedRefund ? { label: "Gutschein-Verkaufsstorno" } : {})
       },
-      correctionKind: correctionPayment ? (kindIndex === 5 ? "partial" : "full") : null,
-      status: correctionPayment ? (fields[2] === 2 ? "Rückzahlung nicht erfasst" : "Forderung gemindert") : fields[2] === 1 ? "Offen" : "Bezahlt",
+      correctionKind: confirmedRefund ? "voucher-sale-cancellation" : correctionPayment ? (kindIndex === 5 ? "partial" : "full") : null,
+      status: confirmedRefund ? "Rückzahlung bestätigt" : correctionPayment ? (fields[2] === 2 ? "Rückzahlung nicht erfasst" : "Forderung gemindert") : fields[2] === 1 ? "Offen" : "Bezahlt",
       paymentStatus: fields[2] === 1 ? "open" : fields[2] === 0 || correctionPayment ? "paid" : (() => { throw publicError("PUBLIC_DOCUMENT_INVALID", "Der Zahlungsstatus im digitalen Dokument ist ungültig."); })(),
-      paymentStatusLabel: correctionPayment ? (fields[2] === 2 ? "Rückzahlung nicht erfasst" : "Forderung gemindert") : fields[2] === 1 ? "Offen" : "Bezahlt",
+      paymentStatusLabel: confirmedRefund ? "Rückzahlung bestätigt" : correctionPayment ? (fields[2] === 2 ? "Rückzahlung nicht erfasst" : "Forderung gemindert") : fields[2] === 1 ? "Offen" : "Bezahlt",
       paymentMethod: hydratePaymentMethod(fields[3]),
       dateTime: expandDateTime(fields[4], "Belegdatum"),
       issuer: hydrateIssuer(fields[5]),

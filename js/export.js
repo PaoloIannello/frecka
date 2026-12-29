@@ -477,10 +477,12 @@
   }
 
   function receiptDateValue(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return text(receipt.voucherSaleCancellationSnapshot.refund.date);
     return text(receipt.date) || text(receipt.completedAt) || text(receipt.createdAt) || text(receipt.sortKey);
   }
 
   function receiptTimeValue(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return "";
     return text(receipt.time) || text(receipt.completedAt) || text(receipt.createdAt) || text(receipt.sortKey);
   }
 
@@ -493,6 +495,7 @@
   }
 
   function receiptTypeLabel(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return "Gutschein-Verkaufsstorno";
     if (receipt.correctionSnapshot && (receipt.receiptType === "credit" || receipt.type === "credit")) return receipt.correctionSnapshot.kind === "partial" ? "Teilkorrektur" : "Rechnungskorrektur";
     if (receipt.receiptKind === "voucher-sale") return "Gutscheinverkauf";
     if (receipt.receiptType === "cancellation" || receipt.type === "cancellation") return "Stornobeleg";
@@ -505,11 +508,13 @@
   }
 
   function paymentStatusLabel(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return "Rückzahlung bestätigt";
     if (receipt.correctionSnapshot) return receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst" : "Forderung gemindert";
     return receipt.paymentStatus === "open" ? "Offen" : "Bezahlt";
   }
 
   function paymentMethodLabel(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return text(receipt.voucherSaleCancellationSnapshot.refund.method);
     const method = text(receipt.paymentMethod) || text(receipt.payment);
     const labels = { cash: "Bar", card: "Karte", ec: "Karte", voucher: "Gutschein", later: "Später" };
     return labels[method.toLowerCase()] || method;
@@ -577,6 +582,16 @@
   }
 
   function receiptTaxContext(receipt, context) {
+    const cancellation = receipt.voucherSaleCancellationSnapshot;
+    if (cancellation) {
+      const single = cancellation.sourceTaxSnapshot.taxableAtSale;
+      return { unknown: false, taxableGrossCents: single ? cents(receipt, "totalCents", "total") : 0, alreadyTaxedCents: 0,
+        issueCents: single ? 0 : cents(receipt, "totalCents", "total"),
+        taxEvent: single ? "Einzweckgutschein – Verkaufsstorno" : "Mehrzweckgutschein – Ausgaberückzahlung nicht steuerbar",
+        voucherType: single ? "Einzweckgutschein" : "Mehrzweckgutschein", taxableGross: moneyFromCents(single ? receipt.totalCents : 0),
+        alreadyTaxedGross: moneyFromCents(0), nonTaxableIssue: moneyFromCents(single ? 0 : receipt.totalCents),
+        voucherAmount: "", remainderAmount: "", voucherSaleReceipt: text(context.byId.get(cancellation.saleReceiptId)?.number) };
+    }
     const sale = receipt.voucherSaleTaxSnapshot;
     const redemption = receipt.voucherRedemptionTaxSnapshot;
     const unknown = !sale && !redemption && context.voucherRelated(receipt);
@@ -641,13 +656,13 @@
         quantity: quantity(position.quantity),
         unitPrice: moneyFromCents(cents(position, "unitPriceCents", "unitPrice")),
         discount: moneyFromCents(cents(position, "discountCents", "discountTotal")),
-        taxRate: receipt.voucherSaleTaxSnapshot?.taxableAtSale === false ? "" : germanDecimal(position.taxRate, 2),
+        taxRate: receipt.voucherSaleTaxSnapshot?.taxableAtSale === false || receipt.voucherSaleCancellationSnapshot?.sourceTaxSnapshot.taxableAtSale === false ? "" : germanDecimal(position.taxRate, 2),
         net: moneyFromCents(cents(position, "netCents", "netTotal")),
         tax: moneyFromCents(cents(position, "taxCents", "taxAmount")),
         gross: moneyFromCents(cents(position, "grossCents", "total")),
         taxEvent: receiptTaxContext(receipt, context).taxEvent,
         taxableGross: receiptTaxContext(receipt, context).unknown ? ""
-          : moneyFromCents(receipt.voucherSaleTaxSnapshot?.taxableAtSale === false ? 0
+          : moneyFromCents(receipt.voucherSaleTaxSnapshot?.taxableAtSale === false || receipt.voucherSaleCancellationSnapshot?.sourceTaxSnapshot.taxableAtSale === false ? 0
             : receipt.voucherRedemptionTaxSnapshot?.treatment === "single-purpose"
               ? cents(position, "netCents", "netTotal") + cents(position, "taxCents", "taxAmount") : cents(position, "grossCents", "total")),
         alreadyTaxedGross: receiptTaxContext(receipt, context).unknown ? ""
@@ -729,6 +744,7 @@
     receipts.forEach(receipt => {
       const tax = receiptTaxContext(receipt, context);
       if (tax.unknown) { add(summaryCategories.unknown, receipt); return; }
+      if (receipt.voucherSaleCancellationSnapshot?.sourceTaxSnapshot.taxableAtSale === false) { add(summaryCategories.issue, receipt); return; }
       if (receipt.voucherSaleTaxSnapshot?.taxableAtSale === false) { add(summaryCategories.issue, receipt); return; }
       if (tax.alreadyTaxedCents > 0) {
         add(summaryCategories.covered, { ...receipt, netTotalCents: 0, taxTotalCents: 0, totalCents: tax.alreadyTaxedCents });
@@ -863,7 +879,7 @@
       code: text(voucher.code),
       event: voucherEventLabel(history.type),
       date: formatDateKey(timestamp) || text(history.date),
-      time: formatTime(time),
+      time: receipt?.voucherSaleCancellationSnapshot ? "" : formatTime(time),
       amount: moneyFromCents(cents(history, "amountCents", "amount")),
       balanceAfter: moneyFromCents(cents(history, "balanceAfterCents", "balanceAfter")),
       receiptNumber: text(history.receiptNumber) || text(history.receiptReference),
@@ -1073,6 +1089,7 @@
       `Geschäftsbereiche: ${projection.businessAreasLabel}`,
       "",
       `Datumsformat: ${constants.dateFormat}`,
+      "Gutschein-Verkaufsstornos werden nach dem bestätigten tatsächlichen Rückzahlungsdatum gefiltert und ausgewiesen; ihre Belegausstellung kann später liegen. Eine Rückzahlungsuhrzeit wird nicht behauptet.",
       `Uhrzeitformat: ${constants.timeFormat}`,
       "CSV-Format: UTF-8 mit BOM, Semikolon als Trennzeichen, deutsche Dezimaldarstellung.",
       "COMPLIANCE-004F: Übersicht.csv trennt Summenarten; Gesamtsummen verschiedener Summenarten nicht addieren.",

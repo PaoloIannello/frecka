@@ -1,5 +1,15 @@
 # FRECKA V1.0 – Betriebsmodell und TSE-Abgrenzung
 
+## COMPLIANCE-005 – bestätigte Rückzahlung eines unbenutzten Gutscheins
+
+Dieser Folgestand öffnet ausschließlich das Verkaufsstorno eines noch nie eingelösten Gutscheins mit gespeichertem Einzweck-/Mehrzweck-Verkaufssnapshot. Der vollständige Ursprungswert muss unverbraucht vorhanden sein; frühere Einlösungen, Wertgutschriften und Korrekturen schließen diesen V1-Ablauf aus. Historische ungeklärte Verkäufe, Fehlbuchungen ohne tatsächlichen Geldfluss, Teilrückzahlungen und Einlösungsstornos bleiben gesperrt.
+
+Der Unternehmer bestätigt die bereits vollständig erfolgte Rückzahlung ausdrücklich und gibt tatsächliches Rückzahlungsdatum sowie einen aktiven, normalen Zahlungsweg des Gutschein-Unternehmens an. FRECKA führt keine Auszahlung aus und prüft keinen Bankeingang. Betrag und Unternehmen werden aus dem gespeicherten Verkauf bestimmt. Neue ST-Nummer, Stornobeleg, Verkaufslifecycle, Gutscheinrestwert null, Gutscheinsperre und angehängte Historie werden atomar bestätigt. Originalbeträge, Steuer-, Kunden-, Unternehmens-, Branding- und Leistungsort-Snapshots bleiben unverändert. Identische Wiederholungen erzeugen weder eine zweite Rückzahlung noch einen weiteren Stornobeleg; abweichende Bestätigungen werden abgelehnt.
+
+Beim Einzweckgutschein werden exakt die ursprünglichen Netto-/Steuerbeträge gegengebucht. Beim Mehrzweckgutschein bleibt die Ausgaberückzahlung außerhalb des steuerbaren Leistungsumsatzes. Export und Summen verwenden dafür das bestätigte tatsächliche Rückzahlungsdatum, nicht automatisch den gegebenenfalls späteren Tag der Belegausstellung. Das Dokument nennt beide Zusammenhänge; eine unbekannte Rückzahlungsuhrzeit wird nicht erfunden.
+
+Bereits geteilte öffentliche Gutscheinlinks bleiben historische Momentaufnahmen und lassen sich ohne zentrale Datenhaltung nicht fernwiderrufen. Die Einlösesperre gilt für den aktuellen lokalen Datenbestand. Ein älterer Restore oder eine andere Gerätekopie ersetzt keine Synchronisierung und bleibt Gegenstand von COMPLIANCE-006. Neue Stornometadaten benötigen den aktualisierten App-/Viewerstand; ungeprüfte Downgrades sind keine freigegebene Kompatibilitätsstrategie. Kein Release- oder Produktiv-GO allein durch diesen Implementierungsblock.
+
 ## COMPLIANCE-005 – normale Rechnungskorrekturen (lokaler Folgestand)
 
 Die freigegebenen V1-Regeln sind zunächst ausschließlich für normale Belege umgesetzt:

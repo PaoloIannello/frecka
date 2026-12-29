@@ -283,6 +283,7 @@
   }
 
   function receiptKind(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return { code: "cancellation", label: "Gutschein-Verkaufsstorno", title: "Stornobeleg" };
     if (receipt.correctionSnapshot && (receipt.type === "credit" || receipt.receiptType === "credit")) {
       const label = receipt.correctionSnapshot.kind === "partial" ? "Teilkorrektur" : "Rechnungskorrektur";
       return { code: "credit", label, title: label };
@@ -296,6 +297,7 @@
   }
 
   function receiptStatus(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return "Rückzahlung bestätigt";
     if (receipt.correctionSnapshot) return receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst" : "Forderung gemindert";
     if (receipt.status === "cancelled") return "Storniert";
     if (receipt.status === "credited") return "Gutgeschrieben";
@@ -415,6 +417,14 @@
     // Legacy text-only receipts are untouched. Early marked snapshots may already
     // contain these exact generated lines; do not emit them twice.
     const storedFooter = trimmed(receipt.receiptTextSnapshot?.footerText);
+    const saleCancellation = receipt.voucherSaleCancellationSnapshot;
+    if (saleCancellation) {
+      requiredTexts.push(`Gutscheinverkauf ${trimmed(receipt.references?.originalReceiptNumber)} vollständig storniert.`);
+      requiredTexts.push(`Rückzahlung ${formatMoney(saleCancellation.refund.amountCents)} am ${formatGermanDate(saleCancellation.refund.date)} per ${saleCancellation.refund.method} manuell bestätigt.`);
+      requiredTexts.push(saleCancellation.sourceTaxSnapshot.taxableAtSale
+        ? "Einzweckgutschein: Gegenbuchung der beim Verkauf erfassten Umsatzsteuer."
+        : "Mehrzweckgutschein: Rückzahlung der nicht umsatzsteuerbaren Ausgabe; keine Umsatzsteuerkorrektur.");
+    }
     if (receipt.correctionSnapshot) {
       requiredTexts.push(`Korrektur zu ${trimmed(receipt.references?.originalReceiptNumber || receipt.reference)}. ${trimmed(receipt.correctionSnapshot.reason)}`);
       requiredTexts.push(receipt.correctionSnapshot.refundStatus === "not-recorded"
@@ -422,7 +432,7 @@
         : "Die offene Forderung wird um den Korrekturbetrag gemindert.");
     }
     const footer = requiredTexts.length
-      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join(saleTax || redemptionTax || receipt.correctionSnapshot ? " " : "\n")
+      ? [...requiredTexts, ...storedFooter.split(/\r?\n/u).filter(line => !requiredTexts.includes(line.trim()))].filter(Boolean).join(saleTax || redemptionTax || receipt.correctionSnapshot || saleCancellation ? " " : "\n")
       : storedFooter;
     const customerFields = customerDocumentFields(receipt, number, kind, options);
     const voucherPayment = receipt.voucherPayment && typeof receipt.voucherPayment === "object" ? {
@@ -445,7 +455,7 @@
       kind: saleTax ? { ...kind, label: saleTax.taxableAtSale ? "Einzweckgutschein – Verkauf" : "Mehrzweckgutschein – Ausgabe",
         title: saleTax.taxableAtSale ? kind.title : "Ausgabebeleg" }
         : redemptionTax ? { ...kind, label: redemptionTax.treatment === "single-purpose" ? "Einzweckgutschein – Einlösung" : "Mehrzweckgutschein – Einlösung" } : kind,
-      correctionKind: receipt.correctionSnapshot?.kind || null,
+      correctionKind: saleCancellation ? "voucher-sale-cancellation" : receipt.correctionSnapshot?.kind || null,
       taxPresentation: saleTax || redemptionTax ? {
         showTaxes: saleTax?.taxableAtSale === true || Boolean(redemptionTax),
         netLabel: redemptionTax?.treatment === "single-purpose" ? "Netto der Zuzahlung" : "Netto",
@@ -454,7 +464,7 @@
       } : null,
       status: receiptStatus(receipt),
       paymentStatus: receipt.paymentStatus === "open" ? "open" : "paid",
-      paymentStatusLabel: receipt.correctionSnapshot ? receiptStatus(receipt) : receipt.paymentStatus === "open" ? "Offen" : "Bezahlt",
+      paymentStatusLabel: receipt.correctionSnapshot || saleCancellation ? receiptStatus(receipt) : receipt.paymentStatus === "open" ? "Offen" : "Bezahlt",
       paymentMethod: trimmed(receipt.paymentMethod || receipt.payment) || "Noch nicht erfasst",
       dateTime: formatGermanDateTime({ date: receipt.date, time: receipt.time, iso: receipt.completedAt || receipt.createdAt || receipt.sortKey }),
       issuer,

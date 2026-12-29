@@ -6646,6 +6646,268 @@
     ];
   }
 
+  function buildVoucherSaleCancellationTests(context) {
+    const dateKey = iso => new Date(iso).toLocaleDateString("sv-SE");
+    const fixture = async (label, treatment = "single-purpose", rate = 19) => {
+      const client = context.makeClient(`voucher-sale-cancel-${label}`);
+      const initial = completeTenantSnapshotFixture(client.tenantId);
+      initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+        formatVersion: 1, treatment, taxRate: treatment === "single-purpose" ? rate : null,
+        businessAreaIds: ["hair"], redemptionTerms: "Bestätigtes Testangebot", confirmedAt: "2020-01-01T10:00:00.000Z"
+      });
+      await client.restoreTenantSnapshot(initial);
+      const soldAt = new Date(Date.now() - 3 * 86400000).toISOString();
+      const refundDate = dateKey(Date.now() - 86400000);
+      const voucher = voucherDraftFixture(`cancel-${label}`, { createdAt: soldAt, updatedAt: soldAt, soldAtIso: soldAt,
+        soldAt: new Date(soldAt).toLocaleDateString("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }),
+        history: [{ id: `sold-${label}`, type: "sold", occurredAt: soldAt, amount: 100, balanceAfter: 100 }]
+      });
+      const draft = voucherSaleReceiptFixture(voucher);
+      Object.assign(draft, { createdAt: soldAt, completedAt: soldAt, updatedAt: soldAt, date: voucher.soldAt, sortKey: soldAt });
+      const sale = await client.commitVoucherSale(draft, voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+      const input = { id: `cancel-receipt-${label}`, voucherReference: sale.voucher.reference, companyId: sale.receipt.companyId, reason: "confirmed-refund",
+        refund: { confirmed: true, amountCents: 10000, date: refundDate, paymentChoiceId: "cash", method: "Bar" } };
+      const cancel = request => client.commitVoucherSaleCancellation(request || input, sale.settingsRecord, sale.receiptsRecord, sale.vouchersRecord);
+      return { client, sale, input, cancel };
+    };
+    return [
+      ...[{ treatment: "single-purpose", rate: 19 }, { treatment: "single-purpose", rate: 7 }, { treatment: "multi-purpose", rate: null }].map(({ treatment, rate }) => ({
+        name: `COMPLIANCE-005: Gutschein-Verkaufsstorno ${treatment}/${rate} atomar mit Rückzahlung und Snapshot`, run: async () => {
+          const test = await fixture(`${treatment}-${rate}`, treatment, rate);
+          const before = clone(test.sale);
+          const beforeStores = (await test.client.exportTenantSnapshot()).stores;
+          const result = await test.cancel();
+          assert(result.created, "Storno nicht bestätigt");
+          assertEqual(result.voucher.status, "cancelled", "Gutschein nicht gesperrt");
+          assertEqual(result.voucher.currentValueCents, 0, "Restwert nicht null");
+          assertEqual(result.receipt.totalCents, -10000, "Falscher Rückzahlungsbetrag");
+          assertEqual(result.receipt.netTotalCents, -test.sale.receipt.netTotalCents, "Falsche Netto-Gegenbuchung");
+          assertEqual(result.receipt.taxTotalCents, -test.sale.receipt.taxTotalCents, "Falsche Steuer-Gegenbuchung");
+          assertEqual(result.receipt.paymentRecordedAt, null, "Falsches positives Zahlungsdatum");
+          assertEqual(result.receipt.paymentEvents.length, 0, "Ursprüngliche Zahlung als neue Zahlung kopiert");
+          assertEqual(result.voucher.history.length, 2, "Falsche Historienlänge");
+          assertDeepEqual(result.voucher.history[0], before.voucher.history[0], "Verkaufshistorie verändert");
+          assertEqual(result.voucher.history[1].receiptReference, result.receipt.id, "Historie ohne Storno-ID");
+          const original = result.receiptsRecord.receipts.find(entry => entry.id === test.sale.receipt.id);
+          assertEqual(original.status, "cancelled", "Originalstatus fehlt");
+          for (const key of ["positions", "taxBreakdown", "totalCents", "netTotalCents", "taxTotalCents", "companySnapshot", "brandingSnapshot", "customerSnapshot", "serviceLocationSnapshot", "voucherSaleTaxSnapshot"]) {
+            assertDeepEqual(original[key], before.receipt[key], `Original ${key} verändert`);
+          }
+          const snapshot = await test.client.exportTenantSnapshot();
+          for (const key of ["catalog", "customers", "prescriptions", "treatmentRecords"]) assertDeepEqual(snapshot.stores[key], beforeStores[key], `Storno veränderte ${key}`);
+          const encrypted = await backupApi.encryptTenantSnapshot(snapshot, "Gutschein Storno Sicherung 2030");
+          await test.client.restoreTenantSnapshot(await backupApi.decryptTenantSnapshot(encrypted, "Gutschein Storno Sicherung 2030"));
+          test.client.closeDatabase();
+          assertDeepEqual((await test.client.readReceipts()).receipts.find(entry => entry.id === result.receipt.id), result.receipt, "Restore oder Reload änderte Storno");
+          const model = documentApi.createReceiptDocumentModel(result.receipt, documentOptions());
+          assertEqual(model.paymentStatusLabel, "Rückzahlung bestätigt", "Rückzahlung nicht sichtbar");
+          assert(model.texts.footer.includes("manuell bestätigt"), "Bestätigung fehlt im Dokument");
+          const bundle = await publicDocumentApi.createPublicBundle(model, { baseUrl: "https://app.example.invalid/", qrService: qrApi });
+          assertEqual((await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi })).model.paymentStatusLabel, "Rückzahlung bestätigt", "Public Viewer verwechselt Rückzahlung");
+          assert(pdfHeader(await documentApi.createPdfBytes({ ...model, qr: bundle.model.qr })).startsWith("%PDF-"), "Storno-PDF fehlt");
+          const projection = exportApi.createExportProjection(snapshot, { exportType: "tax-advisor", periodType: "custom", dateFrom: test.input.refund.date, dateTo: test.input.refund.date, businessAreaId: "all" });
+          const row = projection.receipts.find(entry => entry.receiptNumber === result.receipt.number);
+          assert(row, "Storno fehlt im Rückzahlungszeitraum");
+          assertEqual(row.time, "", "Unbekannte Rückzahlungsuhrzeit erfunden");
+          assertEqual(row.taxEvent, treatment === "single-purpose" ? "Einzweckgutschein – Verkaufsstorno" : "Mehrzweckgutschein – Ausgaberückzahlung nicht steuerbar", "Falsche steuerliche Kategorie");
+          assertEqual(row.paymentStatus, "Rückzahlung bestätigt", "Export behauptet andere Zahlung");
+          if (treatment === "multi-purpose") {
+            assertEqual(result.receipt.taxBreakdown.length, 0, "Mehrzweck erzeugt Steuergruppe");
+            assertEqual(row.taxableGross, "0,00", "Mehrzweckrückzahlung als steuerbarer Umsatz exportiert");
+          }
+          const retry = await test.cancel();
+          assertEqual(retry.created, false, "Wiederholung erzeugte zweites Storno");
+          assertEqual(retry.receipt.id, result.receipt.id, "Wiederholung verlor bestätigten Beleg");
+          const saleRetry = await test.client.commitVoucherSale(voucherSaleReceiptFixture(test.sale.voucher), test.sale.voucher,
+            test.sale.settingsRecord, test.sale.receiptsRecord, test.sale.vouchersRecord);
+          assertEqual(saleRetry.created, false, "Wiederholter Verkauf erzeugte nach Storno einen neuen Gutschein");
+          assertEqual(saleRetry.voucher.status, "cancelled", "Wiederholter Verkauf reaktivierte stornierten Gutschein");
+          const bad = clone(snapshot);
+          bad.stores.receipts.receipts.find(entry => entry.id === result.receipt.id).voucherSaleCancellationSnapshot.refund.amountCents -= 1;
+          assertThrows(() => test.client.validateTenantSnapshot(bad), "VOUCHER_CANCELLATION_INVALID", "Manipulierte Rückzahlung akzeptiert");
+        }
+      })),
+      { name: "COMPLIANCE-005: Gutschein-Verkaufsstorno sperrt fehlende, falsche und zukünftige Rückzahlungsbestätigungen", run: async () => {
+        const test = await fixture("invalid-refund");
+        const before = await test.client.exportTenantSnapshot();
+        for (const invalid of ["unconfirmed", "amount", "method", "future", "before-sale", "invalid-date", "no-cash", "foreign-company"]) {
+          const request = clone(test.input);
+          if (invalid === "unconfirmed") request.refund.confirmed = false;
+          if (invalid === "amount") request.refund.amountCents = 9999;
+          if (invalid === "method") request.refund.method = "Nicht eingerichteter Zahlungsweg";
+          if (invalid === "future") request.refund.date = dateKey(Date.now() + 86400000);
+          if (invalid === "before-sale") request.refund.date = dateKey(Date.now() - 5 * 86400000);
+          if (invalid === "invalid-date") request.refund.date = "2026-02-31";
+          if (invalid === "no-cash") request.reason = "no-money-flow";
+          if (invalid === "foreign-company") request.companyId = "foreign-company";
+          await assertRejects(() => test.cancel(request), invalid === "foreign-company" ? "COMPANY_REFERENCE_INVALID" : "VOUCHER_REFUND_REQUIRED", invalid);
+          assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, `${invalid}: Teilzustand oder Nummer verbraucht`);
+        }
+      } },
+      { name: "COMPLIANCE-005: Gutschein-Verkaufsstorno sperrt genutzte und historische Gutscheine", run: async () => {
+        const test = await fixture("used");
+        const draft = voucherRedemptionDraftFixture("used-before-cancel", 5000, 19, 10000);
+        const redemption = await test.client.commitVoucherRedemption(draft, { voucherReference: test.sale.voucher.reference, amountCents: 5000 }, test.sale.settingsRecord, test.sale.receiptsRecord, test.sale.vouchersRecord);
+        await assertRejects(() => test.cancel(), "VOUCHER_NOT_UNUSED", "Veraltete Verkaufssicht nach Einlösung");
+        const before = await test.client.exportTenantSnapshot();
+        await assertRejects(() => test.client.commitReceiptCorrection(redemption.receipt.id, { id: "redemption-still-blocked", type: "cancellation", total: -50 }, redemption.receiptsRecord), "VOUCHER_CORRECTION_NOT_READY", "Einlösungsstorno versehentlich geöffnet");
+        assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Sperre veränderte Einlösung");
+        const historical = before.stores.vouchers.vouchers.find(entry => !entry.configurationSnapshot);
+        assert(historical, "Historische Fixture fehlt");
+        await assertRejects(() => test.cancel({ ...test.input, id: "historical-sale-cancel", voucherReference: historical.reference }), "VOUCHER_CANCELLATION_INVALID", "Historischer ungeklärter Verkauf");
+      } },
+      { name: "COMPLIANCE-005: Gutschein-Verkaufsstorno schützt bei Parallelität und Schreibabbruch vor Doppelstorno", run: async () => {
+        const test = await fixture("parallel");
+        const before = await test.client.exportTenantSnapshot();
+        const originalPut = IDBObjectStore.prototype.put;
+        IDBObjectStore.prototype.put = function(...args) { if (this.name === "vouchers") throw new Error("Test-Abbruch beim Gutschein-Schreiben"); return originalPut.apply(this, args); };
+        try { await assertRejects(() => test.cancel(), "VOUCHER_COMMIT_FAILED", "Schreibabbruch nach Beleg-/Settings-Put"); }
+        finally { IDBObjectStore.prototype.put = originalPut; }
+        assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Abbruch hinterließ Nummer, Beleg oder Gutscheinänderung");
+        const results = await Promise.all([test.cancel(), test.cancel({ ...test.input, id: "second-cancel-click" })]);
+        assertEqual(results.filter(result => result.created).length, 1, "Zwei Stornos bestätigt");
+        assertEqual(results[0].receipt.id, results[1].receipt.id, "Doppelte Stornobelege");
+        const after = await test.client.exportTenantSnapshot();
+        await assertRejects(() => test.cancel({ ...test.input, refund: { ...test.input.refund, method: "EC", paymentChoiceId: "ec" } }), "VOUCHER_CANCELLATION_INVALID", "Abweichende Rückzahlung nach Storno");
+        assertDeepEqual((await test.client.exportTenantSnapshot()).stores, after.stores, "Wiederholung änderte Storno");
+      } },
+      { name: "COMPLIANCE-005: Gutschein-Verkaufsstorno bewahrt ursprüngliche Steuern und sperrt frühere Korrekturen", run: async () => {
+        const test = await fixture("historical-context");
+        const settings = await test.client.readSettings();
+        settings.company.name = "Neuer Unternehmensname";
+        settings.taxSettings.defaultRate = 7;
+        await test.client.writeSettings(settings);
+        const result = await test.cancel();
+        assertDeepEqual(result.receipt.companySnapshot, test.sale.receipt.companySnapshot, "Heutige Firmendaten überschreiben Snapshot");
+        assertEqual(result.receipt.taxTotalCents, -test.sale.receipt.taxTotalCents, "Heutiger Steuersatz überschreibt Originalsteuer");
+        const second = await fixture("prior-correction");
+        const record = clone(second.sale.receiptsRecord);
+        const oldCorrection = clone(second.sale.receipt);
+        delete oldCorrection.voucherSaleTaxSnapshot;
+        Object.assign(oldCorrection, { id: "legacy-sale-correction", number: "GS-2020-000001", receiptNumber: "GS-2020-000001",
+          type: "credit", receiptType: "credit", receiptKind: "", reference: second.sale.receipt.number, referenceId: null,
+          references: { originalReceiptId: null, originalReceiptNumber: second.sale.receipt.number } });
+        record.receipts.push(oldCorrection);
+        await second.client.writeReceipts(record);
+        await assertRejects(() => second.cancel(), "VOUCHER_NOT_UNUSED", "Legacy-Korrektur ohne Ursprungs-ID übersehen");
+      } },
+      { name: "COMPLIANCE-005: Gutschein-Verkaufsstorno validiert Gegenreferenzen und schützt bestätigte Daten", run: async () => {
+        const test = await fixture("cross-invariant", "multi-purpose", null);
+        const result = await test.cancel();
+        const snapshot = await test.client.exportTenantSnapshot();
+        for (const kind of ["missing-receipt", "missing-history", "balance", "source-tax", "refund-date", "source-number", "footer"]) {
+          const bad = clone(snapshot);
+          const voucher = bad.stores.vouchers.vouchers.find(entry => entry.reference === result.voucher.reference);
+          const receipt = bad.stores.receipts.receipts.find(entry => entry.id === result.receipt.id);
+          if (kind === "missing-receipt") bad.stores.receipts.receipts = bad.stores.receipts.receipts.filter(entry => entry.id !== receipt.id);
+          if (kind === "missing-history") voucher.history.pop();
+          if (kind === "balance") { voucher.currentValueCents = 10000; voucher.currentValue = 100; voucher.status = "active"; }
+          if (kind === "source-tax") receipt.voucherSaleCancellationSnapshot.sourceTaxSnapshot.taxableAtSale = true;
+          if (kind === "refund-date") receipt.voucherSaleCancellationSnapshot.refund.date = dateKey(Date.now() - 10 * 86400000);
+          if (kind === "source-number") receipt.references.originalReceiptNumber = "FALSCHE-NUMMER";
+          if (kind === "footer") receipt.receiptTextSnapshot.footerText = "Nachträglich anderer Fußtext";
+          let rejected = false;
+          try { test.client.validateTenantSnapshot(bad); } catch { rejected = true; }
+          assert(rejected, `${kind}: Widerspruch akzeptiert`);
+        }
+        const changed = clone(await test.client.readReceipts());
+        changed.receipts.find(entry => entry.id === result.receipt.id).voucherSaleCancellationSnapshot.refund.method = "EC";
+        await assertRejects(() => test.client.writeReceipts(changed), "CORRECTION_IMMUTABLE", "Bestätigten Storno geändert");
+        const before = await test.client.exportTenantSnapshot();
+        const redemption = voucherRedemptionDraftFixture("cancelled-redeem", 10000);
+        await assertRejects(() => test.client.commitVoucherRedemption(redemption, { voucherReference: result.voucher.reference, amountCents: 10000 }, result.settingsRecord, result.receiptsRecord, result.vouchersRecord), "VOUCHER_CANCELLED", "Stornierter Gutschein erneut eingelöst");
+        assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Abgewiesene Einlösung veränderte Daten");
+      } },
+      { name: "COMPLIANCE-005: Gutschein-Verkaufsstorno sperrt abweichende Historiendaten bei Snapshot und Restore", run: async () => {
+        const test = await fixture("history-refund-date");
+        const result = await test.cancel();
+        const snapshot = await test.client.exportTenantSnapshot();
+        for (const date of ["", dateKey(Date.now() - 2 * 86400000)]) {
+          const bad = clone(snapshot);
+          bad.stores.vouchers.vouchers.find(entry => entry.id === result.voucher.id).history[1].date = date;
+          assertThrows(() => test.client.validateTenantSnapshot(bad), "VOUCHER_RECEIPT_INVARIANT_INVALID", "Abweichendes Historiendatum akzeptiert");
+          await assertRejects(() => test.client.restoreTenantSnapshot(bad), "VOUCHER_RECEIPT_INVARIANT_INVALID", "Restore akzeptierte abweichendes Historiendatum");
+          assertDeepEqual((await test.client.exportTenantSnapshot()).stores, snapshot.stores, "Abgewiesener Restore veränderte Daten");
+        }
+        await test.client.restoreTenantSnapshot(snapshot);
+        const projection = exportApi.createExportProjection(await test.client.exportTenantSnapshot(), { exportType: "tax-advisor", periodType: "custom", dateFrom: test.input.refund.date, dateTo: test.input.refund.date, businessAreaId: "all" });
+        const receiptRow = projection.receipts.find(entry => entry.receiptNumber === result.receipt.number);
+        const historyRow = projection.voucherHistory.find(entry => entry.receiptNumber === result.receipt.number);
+        assert(receiptRow && historyRow, "Storno und Historie nicht im selben Rückzahlungszeitraum");
+        assertEqual(historyRow.date, receiptRow.date, "Export zeigt unterschiedliche Rückzahlungsdaten");
+      } },
+      ...[320, 390].map(width => ({ name: `COMPLIANCE-005: Gutschein-Verkaufsstorno im Browser bei ${width}px mit Bestätigung und Belegverknüpfung`, run: async () => {
+        const test = await fixture(`ui-${width}`, width === 320 ? "single-purpose" : "multi-purpose");
+        const index = await fetch("../index.html", { cache: "no-store" }).then(response => response.text());
+        const frame = document.createElement("iframe");
+        frame.title = `Gutschein-Verkaufsstorno ${width}px`;
+        frame.style.cssText = `position:fixed;left:-2000px;top:0;width:${width}px;height:807px;border:0`;
+        setIsolatedAppFrame(frame, isolatedAppMarkup(index, test.client, `voucher/${test.sale.voucher.reference}`, context.databaseName));
+        document.body.append(frame);
+        const wait = async predicate => {
+          for (let attempt = 0; attempt < 160; attempt += 1) {
+            if (await predicate()) return;
+            await new Promise(resolve => setTimeout(resolve, 50));
+          }
+          throw new Error(`Storno-UI wurde nicht bereit: ${predicate}`);
+        };
+        const failures = [];
+        try {
+          const doc = () => frame.contentDocument;
+          const noOverflow = () => assert(doc().documentElement.scrollWidth <= frame.contentWindow.innerWidth, `Überlauf bei ${width}px`);
+          await wait(() => doc()?.querySelector("#voucherSaleCancellationForm"));
+          const form = doc().querySelector("#voucherSaleCancellationForm");
+          form.parentElement.open = true;
+          form.elements.refundMethod.value = "cash";
+          form.elements.refundDate.value = test.input.refund.date;
+          assert(!form.elements.refundConfirmed.checked, "Rückzahlung bereits vorausbestätigt");
+          form.requestSubmit();
+          await new Promise(resolve => setTimeout(resolve, 50));
+          assertEqual((await test.client.readVouchers()).vouchers.find(entry => entry.reference === test.sale.voucher.reference).status, "active", "Storno ohne Bestätigung ausgeführt");
+          noOverflow();
+          form.elements.refundConfirmed.checked = true;
+          form.requestSubmit();
+          await wait(() => !doc()?.querySelector("#voucherSaleCancellationForm") && doc()?.body.textContent.includes("Rückzahlung bestätigt"));
+          const voucher = (await test.client.readVouchers()).vouchers.find(entry => entry.reference === test.sale.voucher.reference);
+          assertEqual(voucher.status, "cancelled", "UI sperrte Gutschein nicht");
+          const link = doc().querySelector(`[data-open-receipt="${voucher.cancellationReceiptId}"]`);
+          assert(link, "Stornobeleg aus Historie nicht erreichbar");
+          noOverflow();
+          link.click();
+          await wait(() => doc()?.querySelector(".receipt-detail-page"));
+          assert(doc().body.textContent.includes("Gutschein-Verkaufsstorno"), "Stornobeleg falsch benannt");
+          assert(doc().body.textContent.includes("Rückzahlung bestätigt"), "Beleg bestätigt Rückzahlung nicht");
+          assert(!doc().querySelector('[data-action="cancel-receipt"]'), "Stornobeleg erneut stornierbar");
+          const detailValue = label => Array.from(doc().querySelectorAll(".receipt-detail-row"))
+            .find(row => row.querySelector("span")?.textContent === label)?.querySelector("strong")?.textContent;
+          assertEqual(detailValue("Rückzahlungsweg"), "Bar", "Bestätigter Rückzahlungsweg fehlt im Belegdetail");
+          assertEqual(detailValue("Rückzahlungsdatum"), test.input.refund.date.split("-").reverse().join("."), "Tatsächliches Rückzahlungsdatum fehlt im Belegdetail");
+          assertEqual(detailValue("Zahlungsart"), undefined, "Storno zeigt irreführende normale Zahlungsart");
+          assert(!doc().querySelector('[data-action="copy-receipt"]'), "Stornobeleg zum Duplizieren angeboten");
+          const beforeCopy = (await test.client.exportTenantSnapshot()).stores;
+          const forcedCopy = doc().createElement("button");
+          forcedCopy.type = "button";
+          forcedCopy.dataset.action = "copy-receipt";
+          doc().querySelector(".receipt-detail-page").append(forcedCopy);
+          const previousHash = frame.contentWindow.location.hash;
+          forcedCopy.click();
+          await new Promise(resolve => setTimeout(resolve, 50));
+          forcedCopy.remove();
+          assertEqual(frame.contentWindow.location.hash, previousHash, "Erzwungenes Duplizieren öffnete Belegentwurf");
+          assert(doc().querySelector(".receipt-detail-page"), "Handler übernahm Storno in normalen Belegentwurf");
+          assertDeepEqual((await test.client.exportTenantSnapshot()).stores, beforeCopy, "Erzwungenes Duplizieren veränderte Daten");
+          noOverflow();
+        } catch (error) { failures.push(error); }
+        finally {
+          try { assertDeepEqual(frame.contentWindow?.FRECKA_PRESCRIPTION_UI_ERRORS || [], [], "Storno-UI verursachte Laufzeitfehler"); } catch (error) { failures.push(error); }
+          try { frame.contentWindow?.FRECKA_PERSISTENCE?.closeDatabase(); } catch (error) { failures.push(error); }
+          frame.remove();
+        }
+        if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join("; "));
+      } }))
+    ];
+  }
+
   function buildTests(context) {
     const cryptoPassphrase = "Sehr sicherer Backup Testsatz 2030";
     const wrongCryptoPassphrase = "Ganz andere sichere Passphrase";
@@ -6661,6 +6923,7 @@
     };
     return [
       ...buildNormalCorrectionTests(context),
+      ...buildVoucherSaleCancellationTests(context),
       ...buildOnboardingTests(context),
       ...buildMultiCompanyTests(context),
       ...buildMultiCompanyNumberingTests(context),

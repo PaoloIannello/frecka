@@ -1,5 +1,11 @@
 # FRECKA-Exportkern Version 1
 
+## COMPLIANCE-005 – Gutschein-Verkaufsstorno mit bestätigter Rückzahlung
+
+Neue gekennzeichnete Verkaufsstornos werden ausdrücklich aus `voucherSaleCancellationSnapshot` projiziert und nicht als historisch ungeklärte Gutschein-Korrektur eingeordnet. Einzweck-Verkaufsstornos enthalten die negativen ursprünglichen Netto-/Steuer-/Bruttowerte. Mehrzweck-Ausgaberückzahlungen bleiben mit negativem Geldbetrag separat in der nicht steuerbaren Ausgabe-Kategorie; weder die Beleg- noch Positionszeile behauptet dafür einen steuerbaren Leistungsumsatz. Zahlungsstatus ist „Rückzahlung bestätigt“, Zahlungsweg der bestätigte tatsächliche Rückzahlungsweg. Bestehende CSV-Spalten und Paketstruktur bleiben erhalten.
+
+Zeitraumfilter, Belegzeile und Historienzeile verwenden das bestätigte tatsächliche Rückzahlungsdatum, ohne eine Rückzahlungsuhrzeit zu erfinden. Der ST-Beleg selbst wird am Bestätigungstag ausgestellt und nennt die tatsächliche Rückzahlung gesondert. `Export-Info.txt` erklärt diese Datumsabgrenzung. Geschäftsbereich und steuerliche Herkunft stammen aus dem ursprünglichen Verkauf, nicht aus heutigen Einstellungen oder dem gerade aktiven Arbeitskontext. Die bestehenden historischen „Steuerliche Einordnung ungeklärt“-Kategorien bleiben unverändert.
+
 ## COMPLIANCE-005 – normale Korrekturbelege
 
 Neue positionsbezogene Korrekturen werden aus ihrem gespeicherten Snapshot als **Rechnungskorrektur** oder **Teilkorrektur** ausgegeben; historische Gutschriften behalten ihre bisherige Bezeichnung. Die bestehenden CSV-Spalten und Dateien bleiben erhalten. Negative Netto-/Steuer-/Bruttowerte entsprechen exakt den korrigierten Ursprungspositionsanteilen. Der Zahlungsstatus lautet für neue Korrekturen **Rückzahlung nicht erfasst** oder **Forderung gemindert**, nicht pauschal „Bezahlt“. Beleg-PDF und Public Viewer verwenden dieselbe Abgrenzung. Der Export bestätigt keine tatsächliche Rückzahlung und führt sie nicht aus. Die Gutschein-Kategorien aus COMPLIANCE-004F bleiben unverändert.

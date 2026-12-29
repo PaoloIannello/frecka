@@ -2310,7 +2310,8 @@
       grossCents: centsFrom(group?.grossCents, group?.gross)
     }));
     if (!taxBreakdown.length && positions.length && receipt.voucherSaleTaxSnapshot?.taxableAtSale !== false
-      && receipt.voucherRedemptionTaxSnapshot?.treatment !== "single-purpose") {
+      && receipt.voucherRedemptionTaxSnapshot?.treatment !== "single-purpose"
+      && receipt.voucherSaleCancellationSnapshot?.sourceTaxSnapshot?.taxableAtSale !== false) {
       const groups = new Map();
       positions.forEach(position => {
         const key = String(position.taxRate);
@@ -2400,7 +2401,7 @@
       paymentStatus: receipt.paymentStatus === "open" ? "open" : "paid",
       paymentMethod: nullableStringId(receipt.paymentMethod) || nullableStringId(receipt.payment),
       payment: nullableStringId(receipt.paymentMethod) || nullableStringId(receipt.payment),
-      paymentRecordedAt: receipt.correctionSnapshot !== undefined || receipt.paymentStatus === "open"
+      paymentRecordedAt: receipt.correctionSnapshot !== undefined || receipt.voucherSaleCancellationSnapshot !== undefined || receipt.paymentStatus === "open"
         ? null : stableIso(receipt.paymentRecordedAt, completedAt),
       paymentEvents,
       activities,
@@ -2424,6 +2425,7 @@
     receiptForbiddenKeys.forEach(key => { delete normalized[key]; });
     if (normalized.voucherSaleTaxSnapshot !== undefined) validateVoucherSaleTaxReceipt(normalized);
     if (normalized.voucherRedemptionTaxSnapshot !== undefined) validateVoucherRedemptionTaxReceipt(normalized);
+    if (normalized.voucherSaleCancellationSnapshot !== undefined) validateVoucherSaleCancellationReceipt(normalized);
     if (normalized.correctionSnapshot !== undefined) {
       const marker = normalized.correctionSnapshot;
       const invalid = () => { throw new PersistenceError("CORRECTION_AMOUNT_INVALID", "Der gespeicherte Korrekturkontext ist widersprüchlich."); };
@@ -2732,6 +2734,41 @@
     if (snapshot.taxableAtSale && (receipt.taxBreakdown.length !== 1
       || receipt.taxBreakdown[0].rate !== snapshot.taxRate || receipt.taxBreakdown[0].netCents !== snapshot.netCents
       || receipt.taxBreakdown[0].taxCents !== snapshot.taxCents || receipt.taxBreakdown[0].grossCents !== snapshot.valueCents)) invalid();
+  }
+
+  function localDateKey(timestamp) {
+    const date = new Date(timestamp);
+    return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+  }
+
+  function validateVoucherSaleCancellationReceipt(receipt) {
+    const fail = () => { throw new PersistenceError("VOUCHER_CANCELLATION_INVALID", "Der Gutschein-Verkaufsstorno oder seine Rückzahlungsbestätigung ist widersprüchlich."); };
+    const marker = receipt.voucherSaleCancellationSnapshot;
+    const tax = marker?.sourceTaxSnapshot;
+    const refund = marker?.refund;
+    if (!isPlainObject(marker) || marker.formatVersion !== 1 || receipt.receiptType !== "cancellation"
+      || receipt.receiptKind !== "voucher-sale-cancellation" || receipt.status !== "cancelled"
+      || receipt.correctionSnapshot !== undefined || receipt.voucherSaleTaxSnapshot !== undefined || receipt.voucherRedemptionTaxSnapshot !== undefined
+      || receipt.voucherPayment || receipt.taxSnapshot != null || receipt.paymentEvents.length || receipt.paymentRecordedAt !== null
+      || !nullableStringId(marker.voucherReference) || receipt.voucherReference !== marker.voucherReference
+      || !nullableStringId(marker.saleReceiptId) || receipt.references.originalReceiptId !== marker.saleReceiptId
+      || tax?.formatVersion !== 1 || !["single-purpose", "multi-purpose"].includes(tax.treatment)
+      || tax.taxableAtSale !== (tax.treatment === "single-purpose") || !Number.isSafeInteger(tax.valueCents) || tax.valueCents <= 0
+      || refund?.confirmed !== true || refund.amountCents !== tax.valueCents || !trimmedString(refund.method) || !trimmedString(refund.paymentChoiceId)
+      || typeof refund.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(refund.date)
+      || !Number.isFinite(Date.parse(`${refund.date}T12:00:00Z`)) || new Date(`${refund.date}T12:00:00Z`).toISOString().slice(0, 10) !== refund.date
+      || refund.date > localDateKey(receipt.completedAt) || receipt.totalCents !== -tax.valueCents || receipt.positions.length !== 1) fail();
+    const expected = tax.taxableAtSale ? calculateReceiptTax(tax.valueCents, tax.taxRate, "vat") : null;
+    if (tax.netCents !== (expected?.netCents ?? null) || tax.taxCents !== (expected?.taxCents ?? 0)
+      || (expected ? tax.taxRate <= 0 : tax.taxRate !== null)
+      || receipt.netTotalCents !== -(tax.netCents ?? 0) || receipt.taxTotalCents !== -tax.taxCents) fail();
+    const position = receipt.positions[0];
+    if (position.type !== "voucher-sale" || position.quantity !== 1 || position.totalCents !== receipt.totalCents
+      || position.unitPriceCents !== receipt.totalCents || position.taxRate !== (expected?.taxRate ?? 0)
+      || position.netCents !== receipt.netTotalCents || position.taxCents !== receipt.taxTotalCents || receipt.discountCents !== 0) fail();
+    if (expected ? receipt.taxBreakdown.length !== 1 || receipt.taxBreakdown[0].rate !== tax.taxRate
+      || receipt.taxBreakdown[0].netCents !== receipt.netTotalCents || receipt.taxBreakdown[0].taxCents !== receipt.taxTotalCents
+      || receipt.taxBreakdown[0].grossCents !== receipt.totalCents : receipt.taxBreakdown.length !== 0) fail();
   }
 
   function normalizeVoucherSettings(input) {
@@ -3295,6 +3332,35 @@
           "VOUCHER_REDEMPTION_TAX_CONFLICT", { vouchers: [voucher], receipts: [receipt] }); }
       }
     });
+    const cancellations = receipts.filter(receipt => receipt.voucherSaleCancellationSnapshot !== undefined);
+    cancellations.forEach(receipt => {
+      const marker = receipt.voucherSaleCancellationSnapshot;
+      const voucher = voucherByReference.get(marker?.voucherReference);
+      const source = receiptById.get(marker?.saleReceiptId);
+      const event = voucher?.history?.find(entry => entry.type === "cancelled" && entry.receiptReference === receipt.id && entry.receiptNumber === receipt.number);
+      let valid = true;
+      try { validateVoucherSaleCancellationReceipt(receipt); } catch { valid = false; }
+      if (!valid || !source || !voucher || voucher.companyId !== receipt.companyId || source.companyId !== receipt.companyId
+        || voucher.saleReceipt?.id !== source.id || source.receiptKind !== "voucher-sale" || source.status !== "cancelled"
+        || receipt.references.originalReceiptNumber !== source.number
+        || !sameSerializableValue(marker.sourceTaxSnapshot, source.voucherSaleTaxSnapshot)
+        || marker.refund.date < localDateKey(source.completedAt)
+        || voucher.cancellationReceiptId !== receipt.id || voucher.status !== "cancelled" || voucher.currentValueCents !== 0
+        || voucher.history.length !== 2 || voucher.history[0].type !== "sold" || !event
+        || event.amountCents !== voucher.issuedValueCents || event.balanceAfterCents !== 0 || event.date !== marker.refund.date
+        || (voucher.redemptionReceipts || []).length || cancellations.filter(entry => entry.voucherReference === receipt.voucherReference).length !== 1
+        || !source.references?.correctionIds?.includes(receipt.id)
+        || !source.references?.correctionNumbers?.includes(receipt.number)
+        || ["companySnapshot", "brandingSnapshot", "businessAreaSnapshot", "serviceLocationSnapshot", "customerSnapshot", "contextSnapshot",
+          "invoiceSnapshot", "receiptTextSnapshot", "businessAreaId", "serviceLocationId", "customerId"].some(key => !sameSerializableValue(source[key], receipt[key]))) {
+        addFinding("Gutschein, Verkaufsbeleg und Verkaufsstorno sind nicht vollständig und eindeutig verknüpft.", "VOUCHER_CANCELLATION_INVALID", { vouchers: voucher ? [voucher] : [], receipts: [receipt, source].filter(Boolean) });
+      }
+    });
+    vouchers.filter(voucher => voucher.cancellationReceiptId).forEach(voucher => {
+      if (!cancellations.some(receipt => receipt.id === voucher.cancellationReceiptId && receipt.voucherReference === voucher.reference)) {
+        addFinding("Der Stornobeleg des Gutscheins fehlt.", "VOUCHER_CANCELLATION_INVALID", { vouchers: [voucher] });
+      }
+    });
     return Object.freeze({
       findings: Object.freeze(findings),
       summary: Object.freeze({
@@ -3313,12 +3379,13 @@
     return inspection.summary;
   }
 
-  function validateVoucherCommitInvariant(mode, receipt, voucher) {
+  function validateVoucherCommitInvariant(mode, receipt, voucher, relatedReceipts = []) {
     if (!nullableStringId(receipt?.companyId) || receipt.companyId !== voucher?.companyId) {
       throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Gutschein und Beleg gehören zu unterschiedlichen Unternehmensprofilen.");
     }
     if (mode === "sale") {
-      return validateVoucherReceiptInvariant([receipt], [voucher]);
+      const cancellation = relatedReceipts.find(entry => entry.id === voucher.cancellationReceiptId);
+      return validateVoucherReceiptInvariant(cancellation ? [receipt, cancellation] : [receipt], [voucher]);
     }
 
     const historyEntry = voucher.history.find(entry => (
@@ -6632,16 +6699,16 @@
                   throw new PersistenceError("UNSUPPORTED_FORMAT", "Für diese ältere Belegformatversion ist noch keine Migration verfügbar.");
                 }
                 writtenRecord = normalizeReceiptsRecord(requestedSnapshot, requestedSnapshot, tenantId).record;
-                if (existing?.receipts?.some(previous => previous.correctionSnapshot !== undefined
+                if (existing?.receipts?.some(previous => (previous.correctionSnapshot !== undefined || previous.voucherSaleCancellationSnapshot !== undefined)
                   && !writtenRecord.receipts.some(receipt => receipt.id === previous.id))) {
                   throw new PersistenceError("CORRECTION_IMMUTABLE", "Bestätigte Rechnungskorrekturen dürfen nicht entfernt werden.");
                 }
                 writtenRecord.receipts.forEach(receipt => {
                   const previous = existing?.receipts?.find(entry => entry.id === receipt.id);
-                  if (previous?.correctionSnapshot !== undefined && !sameSerializableValue(previous, receipt)) {
+                  if ((previous?.correctionSnapshot !== undefined || previous?.voucherSaleCancellationSnapshot !== undefined) && !sameSerializableValue(previous, receipt)) {
                     throw new PersistenceError("CORRECTION_IMMUTABLE", "Bestätigte Rechnungskorrekturen dürfen nicht verändert werden.");
                   }
-                  if (!previous && receipt.correctionSnapshot !== undefined) {
+                  if (!previous && (receipt.correctionSnapshot !== undefined || receipt.voucherSaleCancellationSnapshot !== undefined)) {
                     throw new PersistenceError("CORRECTION_IMMUTABLE", "Neue Korrekturen müssen über den Korrekturabschluss gespeichert werden.");
                   }
                   if (previous?.voucherRedemptionTaxSnapshot !== undefined
@@ -6845,7 +6912,7 @@
                       "id", "companyId", "reference", "code", "issuedValueCents", "createdAt", "saleReceipt",
                       "businessAreaId", "serviceLocationId",
                       "companySnapshot", "brandingSnapshot", "businessAreaSnapshot", "serviceLocationSnapshot",
-                      "customerSnapshot", "contextSnapshot", "presentationSnapshot", "configurationSnapshot"
+                      "customerSnapshot", "contextSnapshot", "presentationSnapshot", "configurationSnapshot", "cancellationReceiptId"
                     ];
                     if (immutableFields.some(field => JSON.stringify(previous[field]) !== JSON.stringify(nextVoucher[field]))) {
                       throw new PersistenceError("VOUCHER_SNAPSHOT_IMMUTABLE", "Gutscheinstammdaten und Verkaufssnapshots dürfen nach dem Verkauf nicht verändert werden.");
@@ -7019,7 +7086,7 @@
       if (existingById) {
         return { created: false, receipt: existingById, receiptsRecord: currentReceipts, settingsRecord: mergedSettings };
       }
-      if (draft.correctionSnapshot !== undefined || ["credit", "cancellation"].includes(draft.receiptType || draft.type)) {
+      if (draft.correctionSnapshot !== undefined || draft.voucherSaleCancellationSnapshot !== undefined || ["credit", "cancellation"].includes(draft.receiptType || draft.type)) {
         throw new PersistenceError("CORRECTION_IMMUTABLE", "Korrekturen müssen über den Korrekturabschluss gespeichert werden.");
       }
       if (!redemption && draft.voucherPayment != null) {
@@ -7353,6 +7420,10 @@
         if (!nullableStringId(input?.id) || !nullableStringId(input?.reference) || !normalizedVoucherCode(input?.code)) {
           return Promise.reject(new PersistenceError("INVALID_DATA", "Der neue Gutschein besitzt keine stabile ID, Referenz oder keinen sichtbaren Code."));
         }
+      } else if (mode === "sale-cancellation") {
+        if (!nullableStringId(input?.voucherReference) || input.reason !== "confirmed-refund") {
+          return Promise.reject(new PersistenceError("VOUCHER_REFUND_REQUIRED", "Nur eine vollständig bestätigte Rückzahlung ist freigegeben. Fehlbuchungen ohne Geldfluss sind hier gesperrt."));
+        }
       } else if (mode === "redemption") {
         if (!nullableStringId(input?.voucherReference) || !Number.isInteger(input?.amountCents) || input.amountCents <= 0) {
           return Promise.reject(new PersistenceError("INVALID_DATA", "Die Gutscheineinlösung besitzt keine gültige Referenz oder keinen gültigen Betrag."));
@@ -7414,7 +7485,83 @@
                 const existingReceipt = currentReceipts.receipts.find(receipt => receipt.id === draft.id);
                 let voucher;
 
-                if (mode === "sale") {
+                if (mode === "sale-cancellation") {
+                  if (!settingsRequest.result) throw new PersistenceError("VOUCHER_CANCELLATION_INVALID", "Der gespeicherte Gutscheinbestand fehlt.");
+                  const settings = normalizeSettingsRecord(settingsRequest.result, settingsRequest.result, tenantId).record;
+                  voucher = currentVouchers.vouchers.find(entry => entry.reference === input.voucherReference);
+                  if (!voucher) throw new PersistenceError("VOUCHER_NOT_FOUND", "Der Gutschein wurde nicht gefunden.");
+                  const source = currentReceipts.receipts.find(entry => entry.id === voucher.saleReceipt?.id);
+                  if (!source || !source.voucherSaleTaxSnapshot) throw new PersistenceError("VOUCHER_CANCELLATION_INVALID", "Die steuerliche Einordnung des historischen Gutscheinverkaufs ist ungeklärt. Ein Verkaufsstorno ist hier nicht möglich.");
+                  assertCompanyProductive(settings, source.companyId, appBuild);
+                  if (input.companyId !== source.companyId || voucher.companyId !== source.companyId) throw new PersistenceError("COMPANY_REFERENCE_INVALID", "Der Gutschein gehört nicht zum gewählten Unternehmen.");
+                  const refund = { confirmed: input.refund?.confirmed, amountCents: input.refund?.amountCents,
+                    date: input.refund?.date, method: input.refund?.method, paymentChoiceId: input.refund?.paymentChoiceId };
+                  const existingCancellation = currentReceipts.receipts.find(entry => entry.id === voucher.cancellationReceiptId);
+                  if (existingCancellation) {
+                    validateVoucherReceiptInvariant([source, existingCancellation], [voucher]);
+                    if (!sameSerializableValue(refund, existingCancellation.voucherSaleCancellationSnapshot.refund)
+                      || (existingReceipt && existingReceipt.id !== existingCancellation.id)) throw new PersistenceError("VOUCHER_CANCELLATION_INVALID", "Dieser Gutschein wurde bereits mit einer anderen Rückzahlungsbestätigung storniert.");
+                    committedResult = { created: false, receipt: existingCancellation, voucher, receiptsRecord: currentReceipts, vouchersRecord: currentVouchers, settingsRecord: attachLegacySettingsAliases(settings) };
+                    return;
+                  }
+                  if (existingReceipt || source.status !== "completed" || source.receiptType !== "receipt" || source.paymentStatus !== "paid"
+                    || voucher.status !== "active" || voucher.currentValueCents !== voucher.issuedValueCents
+                    || voucher.history.length !== 1 || voucher.history[0].type !== "sold"
+                    || voucher.redemptionReferences.length || (voucher.redemptionReceipts || []).length
+                    || source.references.correctionIds.length || source.references.correctionNumbers.length
+                    || currentReceipts.receipts.some(entry => entry.voucherPayment?.reference === voucher.reference
+                      || entry.companyId === source.companyId && (entry.references?.originalReceiptId === source.id
+                        || !entry.references?.originalReceiptId && entry.references?.originalReceiptNumber === source.number))) {
+                    throw new PersistenceError("VOUCHER_NOT_UNUSED", "Nur ein noch nie eingelöster, ungekürzter Gutschein kann vollständig storniert werden.");
+                  }
+                  validateVoucherCommitInvariant("sale", source, voucher);
+                  const profile = companyProfileById(settings, source.companyId);
+                  if (refund?.confirmed !== true || refund.amountCents !== voucher.issuedValueCents
+                    || !profile.paymentChoices.some(choice => choice.active && choice.id !== "voucher" && choice.id === refund.paymentChoiceId && choice.title === refund.method)) {
+                    throw new PersistenceError("VOUCHER_REFUND_REQUIRED", "Bitte die vollständige Rückzahlung und ihren tatsächlichen Zahlungsweg bestätigen.");
+                  }
+                  const completedAt = new Date().toISOString();
+                  if (typeof refund.date !== "string" || !/^\d{4}-\d{2}-\d{2}$/u.test(refund.date)
+                    || !Number.isFinite(Date.parse(`${refund.date}T12:00:00Z`)) || new Date(`${refund.date}T12:00:00Z`).toISOString().slice(0, 10) !== refund.date
+                    || refund.date < localDateKey(source.completedAt) || refund.date > localDateKey(completedAt)) {
+                    throw new PersistenceError("VOUCHER_REFUND_REQUIRED", "Bitte das tatsächliche Rückzahlungsdatum zwischen Verkauf und heute angeben.");
+                  }
+                  const tax = source.voucherSaleTaxSnapshot;
+                  const allocated = allocateReceiptNumber(settings, source.companyId, "cancellation", completedAt, currentReceipts);
+                  const position = normalizeReceiptPosition({ ...source.positions[0], unitPriceCents: -tax.valueCents, originalUnitPriceCents: -tax.valueCents,
+                    totalCents: -tax.valueCents, originalTotalCents: -tax.valueCents, netCents: -(tax.netCents ?? 0), taxCents: -tax.taxCents });
+                  const correction = normalizeReceiptEntry({ id: draft.id, companyId: source.companyId, number: allocated.number,
+                    receiptType: "cancellation", status: "cancelled", receiptKind: "voucher-sale-cancellation", voucherReference: voucher.reference,
+                    voucherSaleCancellationSnapshot: { formatVersion: 1, voucherReference: voucher.reference, saleReceiptId: source.id, sourceTaxSnapshot: cloneSafe(tax), refund },
+                    references: { originalReceiptId: source.id, originalReceiptNumber: source.number, correctionIds: [], correctionNumbers: [] },
+                    businessAreaId: source.businessAreaId, businessAreaSnapshot: source.businessAreaSnapshot,
+                    serviceLocationId: source.serviceLocationId, serviceLocationSnapshot: source.serviceLocationSnapshot,
+                    companySnapshot: source.companySnapshot, brandingSnapshot: source.brandingSnapshot, contextSnapshot: source.contextSnapshot,
+                    customerId: source.customerId, customerSnapshot: source.customerSnapshot, taxSnapshot: null,
+                    invoiceSnapshot: cloneSafe(source.invoiceSnapshot), receiptTextSnapshot: cloneSafe(source.receiptTextSnapshot),
+                    positions: [position], totalCents: -tax.valueCents, subtotalCents: -tax.valueCents,
+                    netTotalCents: -(tax.netCents ?? 0), taxTotalCents: -tax.taxCents, taxBreakdown: tax.taxableAtSale
+                      ? [{ rate: tax.taxRate, netCents: -tax.netCents, taxCents: -tax.taxCents, grossCents: -tax.valueCents }] : [],
+                    paymentStatus: "paid", paymentMethod: null, paymentRecordedAt: null, paymentEvents: [],
+                    date: new Intl.DateTimeFormat("de-DE", { day: "2-digit", month: "2-digit", year: "numeric" }).format(new Date(completedAt)), time: new Intl.DateTimeFormat("de-DE", { timeStyle: "short" }).format(new Date(completedAt)),
+                    createdAt: completedAt, completedAt, updatedAt: completedAt,
+                    activities: [{ label: "Gutscheinverkauf storniert; vollständige Rückzahlung bestätigt", occurredAt: completedAt }]
+                  }, completedAt);
+                  currentReceipts.receipts.unshift(correction);
+                  source.status = "cancelled";
+                  source.references.correctionIds = uniqueStrings([...(source.references.correctionIds || []), correction.id]);
+                  source.references.correctionNumbers = uniqueStrings([...(source.references.correctionNumbers || []), correction.number]);
+                  source.activities.push({ label: `Gutscheinverkauf storniert durch ${correction.number}`, occurredAt: completedAt });
+                  source.activity = source.activities; source.updatedAt = completedAt;
+                  voucher = normalizeVoucherEntry({ ...voucher, currentValueCents: 0, currentValue: 0, status: "cancelled", cancellationReceiptId: correction.id,
+                    history: [...voucher.history, { id: `voucher_cancel_${correction.id}`, type: "cancelled", occurredAt: completedAt,
+                      date: refund.date, time: "", amountCents: tax.valueCents, balanceAfterCents: 0, receiptReference: correction.id, receiptNumber: correction.number }], updatedAt: completedAt }, completedAt);
+                  currentVouchers.vouchers.splice(currentVouchers.vouchers.findIndex(entry => entry.reference === voucher.reference), 1, voucher);
+                  validateVoucherReceiptInvariant([source, correction], [voucher]);
+                  validateCompanyEntityReferences(settings, { receipts: currentReceipts, vouchers: currentVouchers });
+                  currentReceipts.updatedAt = completedAt; currentVouchers.updatedAt = completedAt; settings.updatedAt = completedAt;
+                  committedResult = { created: true, receipt: correction, voucher, receiptsRecord: currentReceipts, vouchersRecord: currentVouchers, settingsRecord: attachLegacySettingsAliases(settings) };
+                } else if (mode === "sale") {
                   const duplicate = currentVouchers.vouchers.find(entry => (
                     entry.id === input.id
                     || entry.reference === input.reference
@@ -7424,7 +7571,7 @@
                     if (existingReceipt && duplicate
                       && existingReceipt.voucherReference === duplicate.reference
                       && duplicate.saleReceipt?.id === existingReceipt.id) {
-                      validateVoucherCommitInvariant("sale", existingReceipt, duplicate);
+                      validateVoucherCommitInvariant("sale", existingReceipt, duplicate, currentReceipts.receipts);
                       const mergedSettings = prepareSettingsForReceiptCommit(settingsRequest.result, requestedSettings);
                       committedResult = {
                         created: false,
@@ -7527,6 +7674,7 @@
                     return;
                   }
                   const sale = currentReceipts.receipts.find(receipt => receipt.id === voucher.saleReceipt?.id);
+                  if (voucher.status === "cancelled") throw new PersistenceError("VOUCHER_CANCELLED", "Dieser Gutschein wurde storniert.");
                   const redemptionAreaId = nullableStringId(draft.businessAreaId) || nullableStringId(draft.businessAreaSnapshot?.id) || nullableStringId(draft.contextSnapshot?.businessArea?.id);
                   if (sale?.voucherSaleTaxSnapshot && (companyProfileForBusinessArea(settingsRequest.result || requestedSettings, redemptionAreaId).id !== voucher.companyId
                     || (nullableStringId(draft.companyId) && draft.companyId !== voucher.companyId))) {
@@ -7693,6 +7841,10 @@
 
     function commitVoucherSale(receiptDraft, voucherDraft, settingsRecord, seedReceiptsRecord, seedVouchersRecord) {
       return commitVoucherReceiptTransaction("sale", receiptDraft, voucherDraft, settingsRecord, seedReceiptsRecord, seedVouchersRecord);
+    }
+
+    function commitVoucherSaleCancellation(input, settingsRecord, seedReceiptsRecord, seedVouchersRecord) {
+      return commitVoucherReceiptTransaction("sale-cancellation", { id: input?.id }, input, settingsRecord, seedReceiptsRecord, seedVouchersRecord);
     }
 
     function commitVoucherRedemption(receiptDraft, redemptionInput, settingsRecord, seedReceiptsRecord, seedVouchersRecord, prescriptionInput = null, treatmentInput = null) {
@@ -8414,6 +8566,7 @@
       deleteVouchers,
       commitReceipt,
       commitVoucherSale,
+      commitVoucherSaleCancellation,
       commitVoucherRedemption,
       recordReceiptPayment,
       saveReceiptNote,

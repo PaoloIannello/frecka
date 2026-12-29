@@ -2897,6 +2897,7 @@
   }
 
   function receiptStatusLabel(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return "Rückzahlung bestätigt";
     if (receipt.correctionSnapshot) return receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst" : "Forderung gemindert";
     if (receipt.status === "cancelled") return "Storniert";
     if (receipt.status === "credited") return "Gutgeschrieben";
@@ -2944,6 +2945,7 @@
   }
 
   function receiptKindLabel(receipt) {
+    if (receipt.voucherSaleCancellationSnapshot) return "Gutschein-Verkaufsstorno";
     if (receipt.correctionSnapshot && receipt.type === "credit") return receipt.correctionSnapshot.kind === "partial" ? "Teilkorrektur" : "Rechnungskorrektur";
     if (receipt.receiptKind === "voucher-sale") return "Gutscheinverkauf";
     if (receipt.type === "credit") return "Gutschrift";
@@ -3105,8 +3107,8 @@
         <div class="receipt-detail-row"><span>Belegart</span><strong>${escapeHtml(receiptKindLabel(receipt))}</strong></div>
         ${receipt.contextSnapshot?.businessArea ? `<div class="receipt-detail-row"><span>Geschäftsbereich</span><strong>${escapeHtml(receipt.contextSnapshot.businessArea.label)}</strong></div>` : ""}
         <div class="receipt-detail-row"><span>Kunde</span><strong>${escapeHtml(receiptCustomerLabel(receipt))}</strong></div>
-        <div class="receipt-detail-row"><span>Zahlungsstatus</span><strong>${receipt.correctionSnapshot ? escapeHtml(receiptStatusLabel(receipt)) : receipt.paymentStatus === "open" ? "Offen" : "Bezahlt"}</strong></div>
-        ${receipt.paymentStatus === "open" ? "" : `<div class="receipt-detail-row"><span>Zahlungsart</span><strong>${escapeHtml(receiptPaymentMethodLabel(receipt))}</strong></div>`}
+        <div class="receipt-detail-row"><span>Zahlungsstatus</span><strong>${receipt.correctionSnapshot || receipt.voucherSaleCancellationSnapshot ? escapeHtml(receiptStatusLabel(receipt)) : receipt.paymentStatus === "open" ? "Offen" : "Bezahlt"}</strong></div>
+        ${receipt.voucherSaleCancellationSnapshot ? `<div class="receipt-detail-row"><span>Rückzahlungsweg</span><strong>${escapeHtml(receipt.voucherSaleCancellationSnapshot.refund.method)}</strong></div><div class="receipt-detail-row"><span>Rückzahlungsdatum</span><strong>${escapeHtml(formatGermanDate(receipt.voucherSaleCancellationSnapshot.refund.date))}</strong></div>` : receipt.paymentStatus === "open" ? "" : `<div class="receipt-detail-row"><span>Zahlungsart</span><strong>${escapeHtml(receiptPaymentMethodLabel(receipt))}</strong></div>`}
         ${receipt.voucherPayment ? `<div class="receipt-detail-row"><span>Bezahlt mit Gutschein</span><strong>${formatCurrency(receipt.voucherPayment.amount)}</strong></div><div class="receipt-detail-row"><span>Gutscheincode</span><strong>${escapeHtml(receipt.voucherPayment.code)}</strong></div>` : ""}
         ${receipt.remainderPayment ? `<div class="receipt-detail-row"><span>Restzahlung · ${escapeHtml(receipt.remainderPayment.method)}</span><strong>${formatCurrency(receipt.remainderPayment.amount)}</strong></div>` : ""}
         ${receipt.reference ? `<div class="receipt-detail-row"><span>Bezug</span>${original ? `<button type="button" data-open-receipt="${escapeHtml(original.id)}">${escapeHtml(receipt.reference)}</button>` : `<strong>${escapeHtml(receipt.reference)}</strong>`}</div>` : ""}
@@ -3159,7 +3161,7 @@
       <section class="receipt-primary-actions">
         <button class="button button-secondary" type="button" data-preview-receipt="${escapeHtml(receipt.id)}">${receipt.receiptKind === "voucher-sale" ? "Kassenbon anzeigen" : "Beleg anzeigen"}</button>
         ${documentOutputActionsMarkup("receipt", receipt.id || receipt.number)}
-        ${receipt.receiptKind === "voucher-sale" || receipt.companyId !== activeCompanyId() ? "" : `<button class="button button-secondary" type="button" data-action="copy-receipt">Duplizieren</button>`}
+        ${receipt.receiptKind === "voucher-sale" || receipt.receiptKind === "voucher-sale-cancellation" || receipt.voucherSaleCancellationSnapshot || receipt.companyId !== activeCompanyId() ? "" : `<button class="button button-secondary" type="button" data-action="copy-receipt">Duplizieren</button>`}
       </section>
 
       ${canCorrect ? `<section class="receipt-correction-card">
@@ -3616,11 +3618,12 @@
           const eventReceipt = event.type === "sold"
             ? (linkedReceipt && event.receiptNumber === linkedReceipt.number ? linkedReceipt : null)
             : data.receipts.find(receipt => receipt.companyId === voucher.companyId
-              && receipt.number === event.receiptNumber && receipt.voucherPayment?.reference === voucher.reference) ?? null;
+              && receipt.number === event.receiptNumber && (receipt.voucherPayment?.reference === voucher.reference
+                || receipt.voucherSaleCancellationSnapshot?.voucherReference === voucher.reference)) ?? null;
           return `<article class="voucher-history-item voucher-history-${escapeHtml(event.type)}">
           <span class="voucher-history-marker" aria-hidden="true"></span>
           <div class="voucher-history-main">
-            <div><strong>${escapeHtml(voucherHistoryLabel(event.type))}</strong><time>${escapeHtml(formatGermanDateTime({ date: event.date, time: event.time, iso: event.occurredAt }))}</time></div>
+            <div><strong>${escapeHtml(voucherHistoryLabel(event.type))}</strong><time>${escapeHtml(eventReceipt?.voucherSaleCancellationSnapshot ? formatGermanDate(eventReceipt.voucherSaleCancellationSnapshot.refund.date) : formatGermanDateTime({ date: event.date, time: event.time, iso: event.occurredAt }))}</time></div>
             <dl>
               <div><dt>Betrag</dt><dd>${formatCurrency(event.amount)}</dd></div>
               <div><dt>Restwert danach</dt><dd>${formatCurrency(event.balanceAfter)}</dd></div>
@@ -4056,6 +4059,11 @@
     }
     const presentation = voucherPresentation(voucher);
     const saleReceipt = linkedVoucherSaleReceipt(voucher);
+    const canCancelSale = saleReceipt?.voucherSaleTaxSnapshot && saleReceipt.status === "completed" && voucher.status === "active"
+      && voucher.currentValue === voucher.issuedValue && voucher.history?.length === 1 && voucher.history[0].type === "sold"
+      && !receiptCorrections(saleReceipt).length && !saleReceipt.references?.correctionIds?.length
+      && persistence?.companyProductiveStatus(currentSettingsRecord, voucher.companyId, data.build).productive;
+    const today = new Date().toLocaleDateString("sv-SE");
     const voucherBrandingName = distinctBrandingName(presentation.branding, presentation.issuer);
     mainContent.innerHTML = `<section class="flow-page voucher-detail-page page-enter">
       <div class="flow-head compact-flow-head">
@@ -4106,6 +4114,16 @@
       </section>
 
       ${renderVoucherHistory(voucher)}
+
+      ${canCancelSale ? `<details class="settings-form-card"><summary>Unbenutzten Gutscheinverkauf stornieren</summary>
+        <form id="voucherSaleCancellationForm" data-reference="${escapeHtml(voucher.reference)}" data-operation-id="voucher_cancel_${crypto.randomUUID()}">
+          <p>Vollständige Rückzahlung: <strong>${formatCurrency(voucher.issuedValue)}</strong>. FRECKA führt keine Auszahlung aus. Fehlbuchungen ohne Geldfluss können hier nicht bearbeitet werden.</p>
+          <label class="setting-field"><span>Tatsächliches Rückzahlungsdatum</span><input name="refundDate" type="date" min="${escapeHtml(new Date(saleReceipt.completedAt).toLocaleDateString("sv-SE"))}" max="${today}" value="${today}" required></label>
+          <label class="setting-field"><span>Tatsächlicher Zahlungsweg der Rückzahlung</span><select name="refundMethod" required><option value="">Bitte auswählen</option>${receiptPaymentChoices(saleReceipt).map(choice => `<option value="${escapeHtml(choice.id)}">${escapeHtml(choice.title)}</option>`).join("")}</select></label>
+          <label class="company-location-toggle"><input name="refundConfirmed" type="checkbox" required><span>Der vollständige Betrag wurde bereits tatsächlich zurückgezahlt.</span></label>
+          <p data-cancellation-error role="alert" hidden></p>
+          <button class="button button-danger-outline" type="submit">Rückzahlung bestätigen und Verkauf stornieren</button>
+        </form></details>` : ""}
 
       <section class="voucher-detail-actions" aria-label="Gutscheinaktionen">
         <button class="button button-primary" type="button" data-route="voucher-preview">Gutschein anzeigen</button>
@@ -8626,7 +8644,8 @@
     }
     if (action === "copy-receipt") {
       const receipt = receiptById(state.receiptDetailId);
-      if (receipt && receipt.companyId === activeCompanyId() && receipt.receiptKind !== "voucher-sale") {
+      if (receipt && receipt.companyId === activeCompanyId() && receipt.receiptKind !== "voucher-sale"
+        && receipt.receiptKind !== "voucher-sale-cancellation" && !receipt.voucherSaleCancellationSnapshot) {
         resetCheckoutInvoice();
         resetCheckoutPrescription();
         resetCheckoutTreatmentDocumentation();
@@ -8992,6 +9011,36 @@
         state.settingsNoticeIsError = true;
       }
       renderCompanySettings();
+      return;
+    }
+
+    const saleCancellationForm = event.target.closest("#voucherSaleCancellationForm");
+    if (saleCancellationForm) {
+      event.preventDefault();
+      if (pendingSettingsWrites) return;
+      const voucher = voucherByReference(saleCancellationForm.dataset.reference);
+      const source = voucher && linkedVoucherSaleReceipt(voucher);
+      const fields = new FormData(saleCancellationForm);
+      const method = source && receiptPaymentChoices(source).find(choice => choice.id === fields.get("refundMethod"));
+      const errorElement = saleCancellationForm.querySelector("[data-cancellation-error]");
+      if (!voucher || !source || !method || fields.get("refundConfirmed") !== "on") return;
+      pendingSettingsWrites += 1; setSettingsWritePending(true);
+      try {
+        if (!state.receiptsReadyForWrites || !state.vouchersReadyForWrites) throw new Error("Die lokalen Daten sind noch nicht schreibbereit.");
+        const result = await persistence.commitVoucherSaleCancellation({ id: saleCancellationForm.dataset.operationId,
+          voucherReference: voucher.reference, companyId: voucher.companyId, reason: "confirmed-refund",
+          refund: { confirmed: true, amountCents: voucher.issuedValueCents, date: String(fields.get("refundDate")), method: method.title, paymentChoiceId: method.id }
+        }, currentSettingsSnapshot(), persistence.snapshotReceipts(data, persistence.tenantId), persistence.snapshotVouchers(data, persistence.tenantId));
+        applySettingsRecord(result.settingsRecord); applyReceiptsRecord(result.receiptsRecord); applyVouchersRecord(result.vouchersRecord);
+        state.voucherNotice = `Gutscheinverkauf storniert. Rückzahlung bestätigt. Stornobeleg ${result.receipt.number}.`;
+        renderVoucherDetail();
+      } catch (error) {
+        errorElement.textContent = persistenceErrorMessage(error, "Das Verkaufsstorno konnte nicht gespeichert werden.");
+        errorElement.hidden = false;
+      } finally {
+        pendingSettingsWrites = Math.max(0, pendingSettingsWrites - 1);
+        if (!pendingSettingsWrites) setSettingsWritePending(false);
+      }
       return;
     }
 

@@ -6,6 +6,16 @@
 
 ## COMPLIANCE-005 – ergänzender Korrekturvertrag
 
+### Verkaufsstorno unbenutzter Gutscheine
+
+`commitVoucherSaleCancellation` verwendet denselben atomaren Gutschein-Transaktionspfad wie Verkauf und Einlösung. Die Prüfung erfolgt gegen den aktuellen gespeicherten Bestand, nicht gegen veraltete UI-Seeds. Nur bekannte steuerliche Verkaufssnapshots, noch nie verwendete Gutscheine und ausdrücklich bestätigte vollständige Rückzahlungen sind zulässig. Unternehmens-/Produktivguard, gültiges tatsächliches Rückzahlungsdatum zwischen Verkauf und Bestätigung sowie aktiver normaler Zahlungsweg werden vor Nummernvergabe geprüft.
+
+Der neue negative ST-Beleg besitzt `receiptKind: voucher-sale-cancellation` und `voucherSaleCancellationSnapshot` Version 1 mit Gutscheinreferenz, Verkaufsbeleg-ID, unverändertem `sourceTaxSnapshot` und `refund` (`confirmed`, `amountCents`, `date`, `method`, `paymentChoiceId`). Er besitzt keine kopierte ursprüngliche Zahlung und keinen neuen positiven Zahlungszeitpunkt. Der Gutschein verweist über `cancellationReceiptId` auf den Stornobeleg; seine unveränderte Verkaufshistorie erhält genau einen positiven `cancelled`-Abgang des vollen Gutscheinwerts mit Restwert null und Stornoreferenz. Es werden weder Gutschein noch Verkaufsbeleg gelöscht. Der ursprüngliche positive Verkaufsteuersnapshot wird nicht auf dem negativen Beleg wiederverwendet, sondern als unveränderliche Herkunft im besonderen Stornokontext referenziert.
+
+Beleg-/Gutschein-/Historien-Gegenreferenzen und die unveränderten Aussteller-/Kunden-/Steuersnapshots werden auch bei Snapshot, Backup/Restore und Export geprüft. Neue Stornobelege sind gegen generische nachträgliche Änderungen geschützt. Für den Schreibvorgang wird wie bei PERSISTENCE-007 nur das betroffene Gutscheinpaar geprüft; die globale strenge Bestandsprüfung für Backup/Restore und Export bleibt bestehen. Schema und Stores werden nicht erweitert; historische Datensätze erhalten keine automatische neue Klassifikation. Alte Anwendungsversionen sind nicht für die Verarbeitung des neuen Stornokontexts freigegeben.
+
+### Normale Belege
+
 Neue normale Storno-/Korrekturbelege enthalten optional `correctionSnapshot` Version 1: Ursprungs-ID, Art `full`/`partial`, Grund, positive Brutto-/Netto-/Steuer-Centwerte, Rückzahlungsabgrenzung und `allocations` mit stabiler 1-basierter Ursprungspositionsnummer und deren Centanteilen. Die Reihenfolge der abgeschlossenen Ursprungspositionen ist unveränderlich. Korrekturpositionen besitzen dieselbe `sourcePosition`, den ursprünglichen Steuersatz, Menge 1 und negative zugeordnete Beträge; sie behaupten keine Warenrückgabe oder Rezept-/Behandlungsrücknahme.
 
 `commitReceiptCorrection` ermittelt die Restwerte aus dem aktuellen Transaktionsbestand, nicht aus einem möglicherweise veralteten UI-Seed. Netto-/Steuerreste werden kumulativ aus den gespeicherten Ursprungsanteilen abgeleitet. Nummernstand, neuer Korrekturbeleg und Lebenszyklus des Ursprungs werden weiterhin gemeinsam in der bestehenden Receipts-/Settings-Transaktion bestätigt. Bereits bestätigte Korrekturen dürfen durch den generischen Belegschreiber weder verändert noch entfernt werden. Der normale Abschluss akzeptiert keine neuen Korrekturbelege als Umgehung dieses Pfads.
