@@ -1,5 +1,11 @@
 # FRECKA V1.0 – Betriebsmodell und TSE-Abgrenzung
 
+## COMPLIANCE-006 – erster Teilblock: Restore-Verlustschutz
+
+Vollrestore und Sicherheitsbackup sind gegen den Verlust bereits bekannter Geschäftsvorfälle und die Rücksetzung bekannter Nummernstände abgesichert. Ein inkonsistenter aktueller Fachbestand wird nicht still überschrieben. Vorhandene konsistente Fachdaten verlangen eine aktuelle ausdrücklich ausgegebene Sicherheitskopie; vorbereitet bedeutet weder ausgegeben noch nachweislich auf einem Datenträger gespeichert. Die Prüfung wird direkt vor dem Schreiben atomar wiederholt. Ein leerer Ersatzbestand enthält dagegen kein Wissen über nach dem Backup entstandene Vorgänge anderer Geräte; der erforderliche Abgleich vor Weiterarbeit und die Grenze gegenüber Synchronisation werden ausdrücklich erläutert.
+
+Dies schließt COMPLIANCE-006 nicht insgesamt ab. Langzeitaufbewahrung, allgemeiner Änderungsnachweis, Verfahrensdokumentation und produktiver Entwickler-Reset-Schutz bleiben offen. Kein revisionssicheres Archiv und keine pauschale GoBD- oder Produktivfreigabe. Technischer Vertrag: [Backup/Restore](backup-restore.md).
+
 ## COMPLIANCE-005 – bestätigte Rückzahlung eines unbenutzten Gutscheins
 
 Dieser Folgestand öffnet ausschließlich das Verkaufsstorno eines noch nie eingelösten Gutscheins mit gespeichertem Einzweck-/Mehrzweck-Verkaufssnapshot. Der vollständige Ursprungswert muss unverbraucht vorhanden sein; frühere Einlösungen, Wertgutschriften und Korrekturen schließen diesen V1-Ablauf aus. Historische ungeklärte Verkäufe, Fehlbuchungen ohne tatsächlichen Geldfluss, Teilrückzahlungen und Einlösungsstornos bleiben gesperrt.

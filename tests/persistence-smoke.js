@@ -1538,9 +1538,14 @@
         for (const schema of [5, 6]) {
           const old = clone(snapshot); old.appDataSchemaVersion = schema; delete old.stores.prescriptions;
           old.stores.settings.businessAreas.forEach(area => { delete area.features; });
-          await client.restoreTenantSnapshot(old);
-          assertEqual((await client.readPrescriptions()).prescriptions.length, 0, "Alter Vollrestore darf keine späteren Rezepte behalten");
-          assert(!(await client.readSettings()).businessAreas[0].features.prescriptionDocumentation, "Alter Restore aktiviert Capability");
+          await assertRejects(() => client.restoreTenantSnapshot(old), "RESTORE_DATA_LOSS", "Alter Restore darf vorhandene Rezepte nicht entfernen");
+          const databaseName = createDatabaseName();
+          const empty = api.createSettingsPersistence({ databaseName, tenantId: client.tenantId });
+          try {
+            await empty.restoreTenantSnapshot(old);
+            assertEqual((await empty.readPrescriptions()).prescriptions.length, 0, "Alter Vollrestore auf leerem Ziel erfand Rezepte");
+            assert(!(await empty.readSettings()).businessAreas[0].features.prescriptionDocumentation, "Alter Restore aktiviert Capability");
+          } finally { empty.closeDatabase(); await deleteTestDatabase(databaseName); }
         }
       } },
       { name: "PODOLOGY-001/003: Restore-Abbruch nach Behandlungsstore rollt alle sieben Fachstores zurück", run: async () => {
@@ -1549,7 +1554,7 @@
         await client.restoreTenantSnapshot(before);
         const stored = await client.exportTenantSnapshot();
         const after = clone(before);
-        after.stores.prescriptions.prescriptions[0].internalNote = "NEVER-COMMIT";
+        after.stores.prescriptions.prescriptions.push(prescriptionFixture(client.tenantId, { id: "never-commit", internalNote: "NEVER-COMMIT" }));
         after.stores.settings.company.name = "NEVER-COMMIT";
         await assertRejects(() => client.restoreTenantSnapshot(after, { simulateFailureAfterStore: 6 }), "BACKUP_RESTORE_TEST_ABORT", "Abbruch nach siebtem Store");
         assertDeepEqual((await client.exportTenantSnapshot()).stores, stored.stores, "Abbruch hinterließ Teilrestore");
@@ -2413,8 +2418,13 @@
         const legacy = clone(exported);
         legacy.appDataSchemaVersion = 7;
         delete legacy.stores.treatmentRecords;
-        await client.restoreTenantSnapshot(legacy);
-        assertEqual((await client.readTreatmentRecords()).treatmentRecords.length, 0, "Schema-7-Restore erfand Behandlungsdaten");
+        await assertRejects(() => client.restoreTenantSnapshot(legacy), "RESTORE_DATA_LOSS", "Schema-7-Restore entfernte vorhandene Behandlungsdaten");
+        const legacyDatabase = createDatabaseName();
+        const empty = api.createSettingsPersistence({ databaseName: legacyDatabase, tenantId: client.tenantId });
+        try {
+          await empty.restoreTenantSnapshot(legacy);
+          assertEqual((await empty.readTreatmentRecords()).treatmentRecords.length, 0, "Schema-7-Restore auf leerem Ziel erfand Behandlungsdaten");
+        } finally { empty.closeDatabase(); await deleteTestDatabase(legacyDatabase); }
         const incomplete = clone(exported);
         delete incomplete.stores.treatmentRecords;
         assertThrows(() => api.validateTenantSnapshot(incomplete, client.tenantId), "BACKUP_INCOMPLETE", "Schema 8 ohne Behandlungstore");
@@ -2423,7 +2433,7 @@
         const before = await client.exportTenantSnapshot();
         const changed = clone(before);
         changed.stores.settings.company.name = "NEVER-COMMIT";
-        changed.stores.treatmentRecords.treatmentRecords[0].internalDocumentation = "NEVER-COMMIT";
+        changed.stores.customers.customers[0].lastName = "NEVER-COMMIT";
         await assertRejects(() => client.restoreTenantSnapshot(changed, { simulateFailureAfterStore: 6 }),
           "BACKUP_RESTORE_TEST_ABORT", "Abbruch nach siebtem Store");
         assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Abbruch hinterließ Teilrestore");
@@ -3097,6 +3107,7 @@
       });
       window.PROTOTYPE_DATA.users.forEach(user => { user.tenantId = ${JSON.stringify(client.tenantId)}; });
       location.hash = ${JSON.stringify(`#/` + route)};
+      ${options.beforeApp || ""}
     <\/script>`;
     return index.replace('<script src="js/app.js', `${setup}<script src="js/app.js`)
       .replace(/\b(src|href)="(?!#|https?:|data:)([^"]+)"/g, (_, attribute, path) => `${attribute}="${new URL(path, base).href}"`);
@@ -6281,6 +6292,16 @@
             test.doc().querySelector('#backupUnlockForm [name="passphrase"]').value = passphrase;
             test.doc().querySelector("#backupUnlockForm").requestSubmit();
             await waitFor(() => test.doc().querySelector("#backupRestoreConfirmForm"));
+            if (test.doc().querySelector("#backupSafetyForm")) {
+              test.frame.contentWindow.FRECKA_SHARING = { downloadFallback: () => ({ status: "downloaded" }) };
+              const safety = test.doc().querySelector("#backupSafetyForm");
+              safety.elements.passphrase.value = passphrase;
+              safety.elements.passphraseConfirm.value = passphrase;
+              safety.requestSubmit();
+              await waitFor(() => safety.querySelector('[data-action="backup-output-save"]'));
+              safety.querySelector('[data-action="backup-output-save"]').click();
+              await waitFor(() => !test.doc().querySelector("#backupSafetyForm"));
+            }
             test.doc().querySelector('[name="restoreConfirmed"]').checked = true;
             test.doc().querySelector("#backupRestoreConfirmForm").requestSubmit();
             await waitFor(() => test.doc().body.textContent.includes("Die Sicherung wurde vollständig wiederhergestellt."));
@@ -6908,6 +6929,248 @@
     ];
   }
 
+  function buildRestoreSafetyTests(context) {
+    const emptySnapshot = (tenantId, neutral = false) => {
+      const snapshot = completeTenantSnapshotFixture(tenantId);
+      for (const [store, key] of [["catalog", "categories"], ["catalog", "items"], ["catalog", "templateImports"],
+        ["customers", "customers"], ["receipts", "receipts"], ["vouchers", "vouchers"]]) snapshot.stores[store][key] = [];
+      if (neutral) snapshot.stores.settings = api.snapshotSettings(freshRuntimeFixture(tenantId), "not-started", tenantId);
+      else {
+        snapshot.stores.settings.receiptSettings.nextNumber = 1;
+        snapshot.stores.settings.receiptSettings.numbering.nextSequences.receipt = { "2030": 1 };
+      }
+      return snapshot;
+    };
+    const seed = async (label, neutral = false) => {
+      const client = context.makeClient(`restore-safety-${label}`, { manualRestoreSafety: true });
+      const snapshot = neutral ? emptySnapshot(client.tenantId, true) : completeTenantSnapshotFixture(client.tenantId);
+      if (neutral) {
+        // A genuine first start has no legal owner yet and is not itself a valid
+        // business backup. Seed the real empty install records, not an invalid restore.
+        const database = await client.openDatabase();
+        const stores = [api.constants.storeName, api.constants.catalogStoreName, api.constants.customersStoreName,
+          api.constants.receiptsStoreName, api.constants.vouchersStoreName, api.constants.prescriptionsStoreName, api.constants.treatmentRecordsStoreName];
+        await new Promise((resolve, reject) => {
+          const transaction = database.transaction(stores, "readwrite");
+          api.tenantSnapshotConstants.storeKeys.forEach((key, index) => transaction.objectStore(stores[index]).put(snapshot.stores[key]));
+          transaction.oncomplete = resolve;
+          transaction.onabort = () => reject(transaction.error || new Error("Neutraler Test-Erststart fehlgeschlagen"));
+        });
+        return { client, snapshot: api.validateTenantSnapshot(emptySnapshot(client.tenantId), client.tenantId).snapshot };
+      }
+      await client.restoreTenantSnapshot(snapshot);
+      return { client, snapshot: await client.exportTenantSnapshot() };
+    };
+    return [
+      { name: "COMPLIANCE-006: Eingerichtete Settings ohne Belege sind kein leerer Erststart", run: async () => {
+        for (const status of ["completed", "started", "not-started"]) {
+          const client = context.makeClient(`restore-configured-${status}`, { manualRestoreSafety: true });
+          const current = emptySnapshot(client.tenantId);
+          current.stores.settings.companies[0].setup.status = status;
+          await client.restoreTenantSnapshot(current);
+          const stored = await client.exportTenantSnapshot();
+          const target = clone(stored);
+          target.stores.settings.companies[0].company.name = "Veraltete Unternehmensdaten";
+          assert((await client.inspectRestoreSafety(target)).requiresSafetyBackup, `${status}: Unternehmensdaten ungeschützt`);
+          await assertRejects(() => client.restoreTenantSnapshot(target), "RESTORE_SAFETY_REQUIRED", `${status}: Restore ohne Sicherheitsbackup`);
+          assertDeepEqual((await client.exportTenantSnapshot()).stores, stored.stores, "Abweisung veränderte eingerichteten Betrieb");
+          await client.restoreTenantSnapshot(target, { safetyConfirmation: client.confirmRestoreSafetyBackup(stored) });
+        }
+        const { client, snapshot } = await seed("genuine-empty", true);
+        assert(!(await client.inspectRestoreSafety(snapshot)).requiresSafetyBackup, "Neutraler Erststart unnötig gesperrt");
+        await client.restoreTenantSnapshot(snapshot);
+      } },
+      { name: "COMPLIANCE-006: Restore verlangt eine aktuelle ausdrückliche Sicherheitsbackup-Bestätigung", run: async () => {
+        const { client, snapshot } = await seed("confirmation");
+        assert((await client.inspectRestoreSafety(snapshot)).requiresSafetyBackup, "Bestehender Bestand als leer erkannt");
+        await assertRejects(() => client.restoreTenantSnapshot(snapshot), "RESTORE_SAFETY_REQUIRED", "Restore ohne Sicherheitsbackup");
+        await assertRejects(() => client.restoreTenantSnapshot(snapshot, { safetyConfirmation: {} }), "RESTORE_SAFETY_REQUIRED", "Erfundene Bestätigung");
+        const token = client.confirmRestoreSafetyBackup(snapshot);
+        const settings = await client.readSettings();
+        settings.company.contactPerson = "Nach Sicherung geändert";
+        await client.writeSettings(settings);
+        const changed = await client.exportTenantSnapshot();
+        await assertRejects(() => client.restoreTenantSnapshot(snapshot, { safetyConfirmation: token }), "RESTORE_SAFETY_REQUIRED", "Veraltete Bestätigung");
+        assertDeepEqual((await client.exportTenantSnapshot()).stores, changed.stores, "Abweisung veränderte Daten");
+        const fresh = client.confirmRestoreSafetyBackup(changed);
+        await client.restoreTenantSnapshot(snapshot, { safetyConfirmation: fresh });
+        await assertRejects(() => client.restoreTenantSnapshot(snapshot, { safetyConfirmation: fresh }), "RESTORE_SAFETY_REQUIRED", "Verbrauchte Bestätigung erneut verwendet");
+      } },
+      { name: "COMPLIANCE-006: Restore sperrt fehlende oder veränderte Belege und rückläufige Nummern", run: async () => {
+        const { client, snapshot } = await seed("loss");
+        const old = clone(snapshot);
+        await client.inspectRestoreSafety(old);
+        const previouslyConfirmed = client.confirmRestoreSafetyBackup(old);
+        await client.commitReceipt({ ...receiptDraftFixture("after-backup"), companyId: snapshot.stores.settings.activeCompanyId }, snapshot.stores.settings, snapshot.stores.receipts);
+        const current = await client.exportTenantSnapshot();
+        await assertRejects(() => client.inspectRestoreSafety(old), "RESTORE_DATA_LOSS", "Vorschau übersah neueren Beleg");
+        await assertRejects(() => client.restoreTenantSnapshot(old, { safetyConfirmation: previouslyConfirmed }), "RESTORE_DATA_LOSS", "Änderung nach Vorschau vor direktem Restore übersehen");
+        const bad = clone(current);
+        bad.stores.receipts.receipts.find(entry => entry.receiptKind !== "voucher-sale").internalNote = "Anderer gespeicherter Inhalt";
+        await assertRejects(() => client.restoreTenantSnapshot(bad), "RESTORE_DATA_LOSS", "Vorhandener Beleg verändert");
+        const numbering = clone(current);
+        const settings = await client.readSettings();
+        settings.receiptSettings.numbering.nextSequences.cancellation[settings.receiptSettings.numbering.displayYear] = 900;
+        await client.writeSettings(settings);
+        const before = await client.exportTenantSnapshot();
+        await assertRejects(() => client.restoreTenantSnapshot(numbering), "RESTORE_DATA_LOSS", "Zähler oberhalb belegter Nummer zurückgesetzt");
+        assertDeepEqual((await client.exportTenantSnapshot()).stores, before.stores, "Verlustschutz veränderte Bestand");
+      } },
+      { name: "COMPLIANCE-006: Alle Unternehmens- und Nummerntypen bleiben auch ohne gespeicherte Belege geschützt", run: async () => {
+        const client = context.makeClient("restore-all-counters", { manualRestoreSafety: true });
+        const snapshot = completeTenantSnapshotFixture(client.tenantId);
+        snapshot.stores.settings = api.createCompanyProfileSettings(snapshot.stores.settings, { profileCode: "ZWEI",
+          company: { owner: "Zweites Unternehmen", street: "Weg", houseNumber: "2", zip: "12345", city: "Ort" }, year: "2030"
+        }, client.tenantId);
+        const second = snapshot.stores.settings.companies.at(-1);
+        for (const type of ["receipt", "cancellation", "credit"]) second.receiptSettings.numbering.nextSequences[type]["2030"] = 100;
+        second.receiptSettings.nextNumber = 100;
+        await client.restoreTenantSnapshot(snapshot);
+        const stored = await client.exportTenantSnapshot();
+        for (const type of ["receipt", "cancellation", "credit"]) {
+          const older = clone(stored);
+          older.stores.settings.companies.at(-1).receiptSettings.numbering.nextSequences[type]["2030"] = 99;
+          if (type === "receipt") older.stores.settings.companies.at(-1).receiptSettings.nextNumber = 99;
+          await assertRejects(() => client.restoreTenantSnapshot(older), "RESTORE_DATA_LOSS", `${type}: Fremdprofilzähler rückgesetzt`);
+        }
+        const empty = context.makeClient("restore-empty-counters", { manualRestoreSafety: true });
+        const emptySnapshot = completeTenantSnapshotFixture(empty.tenantId);
+        for (const [store, key] of [["catalog", "categories"], ["catalog", "items"], ["catalog", "templateImports"], ["customers", "customers"], ["receipts", "receipts"], ["vouchers", "vouchers"]]) emptySnapshot.stores[store][key] = [];
+        await empty.restoreTenantSnapshot(emptySnapshot);
+        const older = clone(await empty.exportTenantSnapshot());
+        older.stores.settings.receiptSettings.nextNumber = 76;
+        older.stores.settings.receiptSettings.numbering.nextSequences.receipt["2030"] = 76;
+        await assertRejects(() => empty.restoreTenantSnapshot(older), "RESTORE_DATA_LOSS", "Bekannter Nummernstand ohne Belege zurückgesetzt");
+      } },
+      { name: "COMPLIANCE-006: Alte Sicherung reaktiviert weder eingelöste noch stornierte Gutscheine", run: async () => {
+        const client = context.makeClient("restore-voucher-loss", { manualRestoreSafety: true });
+        const initial = completeTenantSnapshotFixture(client.tenantId);
+        initial.stores.settings = api.setCompanyVoucherSettings(initial.stores.settings, initial.stores.settings.activeCompanyId, {
+          formatVersion: 1, treatment: "multi-purpose", taxRate: null, businessAreaIds: ["hair"],
+          redemptionTerms: "Testangebot", confirmedAt: "2020-01-01T10:00:00.000Z"
+        });
+        await client.restoreTenantSnapshot(initial);
+        const soldAt = new Date(Date.now() - 3 * 86400000).toISOString();
+        const voucher = voucherDraftFixture("restore-voucher", { createdAt: soldAt, updatedAt: soldAt, soldAtIso: soldAt,
+          history: [{ type: "sold", occurredAt: soldAt, amount: 100, balanceAfter: 100 }] });
+        const sale = await client.commitVoucherSale(voucherSaleReceiptFixture(voucher), voucher, initial.stores.settings, initial.stores.receipts, initial.stores.vouchers);
+        const old = await client.exportTenantSnapshot();
+        const redeemed = await client.commitVoucherRedemption(voucherRedemptionDraftFixture("after-backup", 5000, 19, 10000),
+          { voucherReference: sale.voucher.reference, amountCents: 5000 }, sale.settingsRecord, sale.receiptsRecord, sale.vouchersRecord);
+        await assertRejects(() => client.restoreTenantSnapshot(old), "RESTORE_DATA_LOSS", "Einlösung rückgängig gemacht");
+        const later = await client.exportTenantSnapshot();
+        const databaseName = createDatabaseName();
+        const target = api.createSettingsPersistence({ databaseName, tenantId: client.tenantId });
+        try {
+          await target.restoreTenantSnapshot(old);
+          await target.restoreTenantSnapshot(later, { safetyConfirmation: target.confirmRestoreSafetyBackup(await target.exportTenantSnapshot()) });
+          assertEqual((await target.readVouchers()).vouchers.find(entry => entry.id === redeemed.voucher.id).currentValueCents, 5000, "Vorwärts-Restore verlor Restwert");
+        } finally { target.closeDatabase(); await deleteTestDatabase(databaseName); }
+        const another = voucherDraftFixture("restore-cancelled", { code: "FRKA-RSTR-0002", createdAt: soldAt, updatedAt: soldAt, soldAtIso: soldAt,
+          history: [{ type: "sold", occurredAt: soldAt, amount: 100, balanceAfter: 100 }] });
+        const secondSale = await client.commitVoucherSale(voucherSaleReceiptFixture(another), another, redeemed.settingsRecord, redeemed.receiptsRecord, redeemed.vouchersRecord);
+        const beforeCancel = await client.exportTenantSnapshot();
+        await client.commitVoucherSaleCancellation({ id: "restore-cancel-st", voucherReference: secondSale.voucher.reference,
+          companyId: secondSale.receipt.companyId, reason: "confirmed-refund", refund: { confirmed: true, amountCents: 10000,
+            date: new Date().toLocaleDateString("sv-SE"), method: "Bar", paymentChoiceId: "cash" }
+        }, secondSale.settingsRecord, secondSale.receiptsRecord, secondSale.vouchersRecord);
+        await assertRejects(() => client.restoreTenantSnapshot(beforeCancel), "RESTORE_DATA_LOSS", "Storno rückgängig gemacht");
+      } },
+      { name: "COMPLIANCE-006: Inkonsistenter Altbestand sperrt Restore statt stiller Reparatur", run: async () => {
+        const { client, snapshot } = await seed("invalid");
+        await client.deleteReceipts();
+        await assertRejects(() => client.inspectRestoreSafety(snapshot), "RESTORE_CURRENT_INVALID", "Inkonsistenter Altbestand in Vorschau übergangen");
+        await assertRejects(() => client.restoreTenantSnapshot(snapshot), "RESTORE_CURRENT_INVALID", "Inkonsistenter Altbestand überschrieben");
+        assertEqual(await client.readReceipts(), null, "Restore schrieb trotz Sperre");
+      } },
+      ...[320, 390].flatMap(width => [false, true].map(startsEmpty => ({ name: `COMPLIANCE-006: Sicherheitsbackup bei ${width}px ${startsEmpty ? "nach veralteter Leer-Vorschau" : "bei vorhandenem Bestand"} erst nach Ausgabe freigegeben`, run: async () => {
+        const { client, snapshot } = await seed(`ui-${width}-${startsEmpty}`);
+        const password = "Restore Sicherheit Kennwort 2030";
+        const encrypted = await backupApi.encryptTenantSnapshot(snapshot, password);
+        const index = await fetch("../index.html", { cache: "no-store" }).then(response => response.text());
+        const frame = document.createElement("iframe");
+        frame.style.cssText = `position:fixed;left:-2000px;top:0;width:${width}px;height:807px;border:0`;
+        setIsolatedAppFrame(frame, isolatedAppMarkup(index, client, "settings-backup", context.databaseName, { beforeApp: `
+          window.safetyOutputs = []; window.safetyResult = "cancelled";
+          ${startsEmpty ? `
+            // Simulate a preview whose empty-target assessment became stale.
+            // The real atomic restore and the refresh inspect call are not mocked.
+            const originalPersistence = window.FRECKA_PERSISTENCE;
+            let firstAssessment = true;
+            window.FRECKA_PERSISTENCE = { ...originalPersistence, inspectRestoreSafety: async snapshot => {
+              const assessment = await originalPersistence.inspectRestoreSafety(snapshot);
+              if (firstAssessment) { firstAssessment = false; return { requiresSafetyBackup: false }; }
+              return assessment;
+            } };
+          ` : ""}
+          const originalBackup = window.FRECKA_BACKUP;
+          window.FRECKA_BACKUP = { ...originalBackup,
+            deliverBackup: async () => { window.safetyOutputs.push("share"); return { status: window.safetyResult }; },
+            downloadBackup: () => { window.safetyOutputs.push("download"); return { status: "downloaded" }; }
+          };
+        ` }));
+        document.body.append(frame);
+        const wait = async predicate => {
+          for (let count = 0; count < 200; count++) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 50)); }
+          throw new Error(`Restore-Sicherheitsablauf nicht bereit: ${predicate}`);
+        };
+        const failures = [];
+        try {
+          const doc = () => frame.contentDocument;
+          await wait(() => doc()?.querySelector("#backupRestoreFile"));
+          const transfer = new frame.contentWindow.DataTransfer();
+          transfer.items.add(new frame.contentWindow.File([encrypted], "test.frecka-backup"));
+          const input = doc().querySelector("#backupRestoreFile"); input.files = transfer.files;
+          input.dispatchEvent(new frame.contentWindow.Event("change", { bubbles: true }));
+          await wait(() => doc()?.querySelector("#backupUnlockForm"));
+          doc().querySelector('#backupUnlockForm [name="passphrase"]').value = password;
+          doc().querySelector("#backupUnlockForm").requestSubmit();
+          await wait(() => doc()?.querySelector("#backupRestoreConfirmForm"));
+          if (startsEmpty) {
+            assert(!doc().querySelector("#backupSafetyForm"), "Neutrales Ziel verlangt Sicherheitsbackup");
+            const customers = await client.readCustomers();
+            customers.customers.push({ ...customersRecordFixture(client.tenantId).customers[0], id: "customer-after-preview" });
+            await client.writeCustomers(customers);
+            doc().querySelector('[name="restoreConfirmed"]').checked = true;
+            doc().querySelector("#backupRestoreConfirmForm").requestSubmit();
+          }
+          await wait(() => doc()?.querySelector("#backupSafetyForm"));
+          assert(doc().querySelector('#backupRestoreConfirmForm button[type="submit"]').disabled, "Restore vor Sicherheitsbackup freigegeben");
+          const normal = doc().querySelector("#backupCreateForm");
+          normal.elements.passphrase.value = password; normal.elements.passphraseConfirm.value = password; normal.requestSubmit();
+          await wait(() => normal.querySelector('[data-action="backup-output-save"]'));
+          const staleNormalButton = normal.querySelector('[data-action="backup-output-save"]');
+          const safety = doc().querySelector("#backupSafetyForm");
+          safety.elements.passphrase.value = password; safety.elements.passphraseConfirm.value = password; safety.requestSubmit();
+          await wait(() => safety.querySelector('[data-action="backup-output-ready"]'));
+          assert(!staleNormalButton.isConnected, "Veralteter normaler Ausgabeknopf blieb stehen");
+          assert(!normal.querySelector('[data-action="backup-output-save"]'), "Fremde Ausgabeknöpfe nicht entfernt");
+          assertEqual(frame.contentWindow.safetyOutputs.length, 0, "Vorbereitung öffnete automatisch Ausgabe");
+          safety.querySelector('[data-action="backup-output-ready"]').click();
+          await wait(() => doc().body.textContent.includes("Das Teilen wurde abgebrochen"));
+          assertEqual(safety.elements.passphrase.value, password, "Abbruch leerte Kennwort");
+          assert(doc().querySelector('#backupRestoreConfirmForm button[type="submit"]').disabled, "Abbruch gab Restore frei");
+          safety.querySelector('[data-action="backup-output-save"]').click();
+          await wait(() => !doc()?.querySelector("#backupSafetyForm"));
+          assertDeepEqual(Array.from(frame.contentWindow.safetyOutputs), ["share", "download"], "Ungewollte Ausgaben");
+          assert(!doc().querySelector('#backupRestoreConfirmForm button[type="submit"]').disabled, "Ausgabe gab Restore nicht frei");
+          assert(!doc().body.textContent.includes("Aktueller Stand wurde gesichert"), "Ungeprüfte Dateispeicherung behauptet");
+          assert(doc().body.textContent.includes("Rezepte und Behandlungsdokumentation"), "Überschreibumfang unvollständig");
+          assert(doc().documentElement.scrollWidth <= frame.contentWindow.innerWidth, "Horizontaler Überlauf");
+          doc().querySelector('[name="restoreConfirmed"]').checked = true;
+          doc().querySelector("#backupRestoreConfirmForm").requestSubmit();
+          await wait(() => doc()?.body.textContent.includes("Die Sicherung wurde vollständig wiederhergestellt."));
+        } catch (error) { failures.push(error); }
+        finally {
+          try { assertDeepEqual(frame.contentWindow?.FRECKA_PRESCRIPTION_UI_ERRORS || [], [], "Restore-UI-Laufzeitfehler"); } catch (error) { failures.push(error); }
+          try { frame.contentWindow?.FRECKA_PERSISTENCE?.closeDatabase(); } catch (error) { failures.push(error); }
+          frame.remove();
+        }
+        if (failures.length) throw new AggregateError(failures, failures.map(error => error.message).join("; "));
+      } })))
+    ];
+  }
+
   function buildTests(context) {
     const cryptoPassphrase = "Sehr sicherer Backup Testsatz 2030";
     const wrongCryptoPassphrase = "Ganz andere sichere Passphrase";
@@ -6924,6 +7187,7 @@
     return [
       ...buildNormalCorrectionTests(context),
       ...buildVoucherSaleCancellationTests(context),
+      ...buildRestoreSafetyTests(context),
       ...buildOnboardingTests(context),
       ...buildMultiCompanyTests(context),
       ...buildMultiCompanyNumberingTests(context),
@@ -8970,7 +9234,8 @@
         name: "USER-002 Anzeigename bleibt nach Persistenz, Backup, Restore und Eigene-Daten-Export erhalten",
         run: async () => {
           const persistence = context.makeClient("user002-roundtrip");
-          const settings = recordFixture(persistence.tenantId, "completed");
+          await persistence.restoreTenantSnapshot(completeTenantSnapshotFixture(persistence.tenantId));
+          const settings = await persistence.readSettings();
           const userId = settings.users[0].id;
           const createdAt = settings.users[0].createdAt;
           settings.users[0].displayName = "Neue Testperson";
@@ -11839,7 +12104,7 @@
           const source = await response.text();
           const errorMessageStart = source.indexOf("function backupPreparationErrorMessage");
           const busyHelperStart = source.indexOf("function setBackupCreateFormBusy", errorMessageStart);
-          const handlerStart = source.indexOf('const backupCreateForm = event.target.closest("#backupCreateForm")');
+          const handlerStart = source.indexOf('const backupCreateForm = event.target.closest("#backupCreateForm, #backupSafetyForm")');
           const handlerEnd = source.indexOf('const backupUnlockForm = event.target.closest("#backupUnlockForm")', handlerStart);
           const outputActionStart = source.indexOf('if (action === "backup-output-ready" || action === "backup-output-save")');
           const outputActionEnd = source.indexOf('if (action === "backup-restore-cancel")', outputActionStart);
@@ -11865,7 +12130,7 @@
           assert(handlerBlock.slice(catchStart).includes('recordBackupFailure("preparation", error)'), "Backup-Vorbereitungsfehler wird nicht datensparsam klassifiziert");
           assert(source.includes("function backupOutputErrorMessage"), "Getrennte Meldung für Backup-Ausgabefehler fehlt");
           assert(source.includes("console.info(`[FRECKA] Sicherung ${safeStage} fehlgeschlagen: ${backupErrorCode(error)}`)"), "Interne Backup-Diagnose protokolliert nicht ausschließlich Phase und Fehlercode");
-          assert(handlerBlock.includes("pendingBackupOutput = prepared"), "Verschlüsselte Sicherung wird nicht ausschließlich als explizit auszugebender Zustand gehalten");
+          assert(handlerBlock.includes("pendingBackupOutput = safety ?") && handlerBlock.includes(": prepared"), "Verschlüsselte Sicherung wird nicht ausschließlich als explizit auszugebender Zustand gehalten");
           assert(!handlerBlock.includes("backup.deliverBackup"), "Backup-Submit startet weiterhin selbst eine Datei- oder Share-Ausgabe");
           assert(handlerBlock.includes("isCurrentBackupCreation(creationEpoch, backupCreateForm)"), "Veraltete asynchrone Backup-Ergebnisse werden nicht verworfen");
           assert(handlerBlock.slice(catchStart).includes("discardPendingBackupOutput()"), "Backup-Fehler verwirft den vorbereiteten Ausgabezustand nicht");
@@ -12860,15 +13125,13 @@
           const target = completeTenantSnapshotFixture(persistence.tenantId, { companyName: "Nachher", createdAt: "2030-03-01T12:00:00.000Z" });
           target.stores.customers.customers[0].lastName = "Wiederhergestellt";
           target.stores.catalog.items[0].name = "Wiederhergestellte Leistung";
-          target.stores.receipts.receipts[1].note = "Wiederhergestellter Beleg";
-          target.stores.vouchers.vouchers[0].qrLink = "https://example.invalid/restored";
           await persistence.restoreTenantSnapshot(before);
           const restored = await persistence.restoreTenantSnapshot(target);
           assertEqual(restored.records.settings.company.name, "Nachher", "Settings wurden nicht ersetzt");
           assertEqual((await persistence.readCustomers()).customers[0].lastName, "Wiederhergestellt", "Kunden wurden nicht ersetzt");
           assertEqual((await persistence.readCatalog()).items[0].name, "Wiederhergestellte Leistung", "Katalog wurde nicht ersetzt");
-          assertEqual((await persistence.readReceipts()).receipts[1].note, "Wiederhergestellter Beleg", "Belege wurden nicht ersetzt");
-          assertEqual((await persistence.readVouchers()).vouchers[0].qrLink, "https://example.invalid/restored", "Gutscheine wurden nicht ersetzt");
+          assertDeepEqual((await persistence.readReceipts()).receipts, restored.records.receipts.receipts, "Belege fehlen nach Restore");
+          assertDeepEqual((await persistence.readVouchers()).vouchers, restored.records.vouchers.vouchers, "Gutscheine fehlen nach Restore");
         }
       },
       {
@@ -12883,6 +13146,9 @@
             lastSuccessfulAt: "2030-03-10T09:00:00.000Z",
             snoozedUntil: "2030-03-18T09:00:00.000Z"
           };
+          await persistence.restoreTenantSnapshot(current);
+          // Restore deliberately preserves local reminder times, even on first
+          // import. Set the current-device times after seeding the complete stores.
           await persistence.writeSettings(current.stores.settings);
 
           const target = completeTenantSnapshotFixture(persistence.tenantId, { companyName: "Wiederhergestellter Betrieb" });
@@ -13022,7 +13288,17 @@
       databaseName,
       makeClient(label, options = {}) {
         const tenantId = `test-${label}-${++tenantCounter}`;
-        const client = api.createSettingsPersistence({ databaseName, tenantId, ...options });
+        const { manualRestoreSafety = false, ...persistenceOptions } = options;
+        const rawClient = api.createSettingsPersistence({ databaseName, tenantId, ...persistenceOptions });
+        // Existing fixture roundtrips explicitly acknowledge a real current snapshot.
+        // Loss checks still run unchanged. COMPLIANCE-006 tests use the raw API.
+        const client = manualRestoreSafety ? rawClient : { ...rawClient, restoreTenantSnapshot: async (snapshot, restoreOptions = {}) => {
+          rawClient.validateTenantSnapshot(snapshot);
+          const assessment = await rawClient.inspectRestoreSafety(snapshot);
+          const safetyConfirmation = assessment.requiresSafetyBackup
+            ? rawClient.confirmRestoreSafetyBackup(await rawClient.exportTenantSnapshot()) : undefined;
+          return rawClient.restoreTenantSnapshot(snapshot, { ...restoreOptions, safetyConfirmation });
+        } };
         clients.add(client);
         return client;
       }

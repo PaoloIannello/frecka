@@ -5054,6 +5054,7 @@
       snapshot: normalizedSnapshot,
       summary: {
         createdAt: normalizedSnapshot.createdAt,
+        companyProfiles: settings.companies.map(entry => companyIdentity(entry.company)),
         companyName: identity.name,
         companyOwner: identity.owner,
         businessAreas: settings.businessAreas.length,
@@ -5580,6 +5581,9 @@
     const appBuild = trimmedString(options.appBuild, trimmedString(globalThis.PROTOTYPE_DATA?.build));
     let databasePromise = null;
     let writeQueue = Promise.resolve();
+    // Session-local acknowledgements of an explicitly delivered safety backup.
+    // They are not exported, persisted, or a claim that the OS saved a file.
+    const restoreSafetyConfirmations = new WeakMap();
 
     const queued = operation => {
       const result = writeQueue.catch(() => {}).then(operation);
@@ -8444,6 +8448,136 @@
       });
     }
 
+    function restoreHasBusinessData(records) {
+      const settings = records.settings;
+      if (settings != null) {
+        // Only the unchanged neutral install configuration counts as an empty
+        // target. A configured company is valuable data even before its first sale.
+        const profile = settings.companies?.[0];
+        const withoutCompanyId = entries => Array.isArray(entries)
+          ? entries.map(({ companyId, ...entry }) => entry) : null;
+        if (!neutralCompanyDefaults || settings.formatVersion !== constants.settingsFormatVersion
+          || settings.companies?.length !== 1 || profile?.setup?.status !== "not-started"
+          || !sameSerializableValue(profile.company, neutralCompanyDefaults.company)
+          || !sameSerializableValue(profile.taxSettings, neutralCompanyDefaults.taxSettings)
+          || !sameSerializableValue(profile.paymentChoices, neutralCompanyDefaults.paymentChoices)
+          || !sameSerializableValue(profile.tseSettings, defaultTseSettings())
+          || profile.voucherSettings !== undefined || profile.license?.serverTenantId || profile.license?.linkedAt
+          || !sameSerializableValue(withoutCompanyId(settings.businessAreas), withoutCompanyId(neutralCompanyDefaults.businessAreas))
+          || !sameSerializableValue(withoutCompanyId(settings.serviceLocations), withoutCompanyId(neutralCompanyDefaults.serviceLocations))
+          || settings.logoAssets?.length !== 0 || settings.treatmentTemplates?.length !== 0
+          || settings.users?.length !== 1 || settings.users[0].displayName !== neutralCompanyDefaults.userDisplayName
+          || settings.backupReminder?.interval !== "weekly"
+          || profile.receiptSettings?.numbering?.mode !== "legacy" || profile.receiptSettings.numbering.profileCode !== null
+          || !sameSerializableValue(profile.receiptSettings.numbering.startSequences, neutralCompanyDefaults.receiptSettings.numbering.startSequences)
+          || receiptNumberTypes.some(type => Object.values(profile.receiptSettings.numbering.nextSequences[type] || {})
+            .some(sequence => sequence !== profile.receiptSettings.numbering.startSequences[type]))
+          || ["footerText", "thankYouText", "currency", "language"].some(key => profile.receiptSettings?.[key] !== neutralCompanyDefaults.receiptSettings[key])) return true;
+      }
+      const collections = [["catalog", "items"], ["catalog", "categories"], ["customers", "customers"],
+        ["receipts", "receipts"], ["vouchers", "vouchers"], ["prescriptions", "prescriptions"],
+        ["treatmentRecords", "treatmentRecords"]];
+      return collections.some(([store, key]) => records[store] != null
+        && (!Array.isArray(records[store][key]) || records[store][key].length > 0));
+    }
+
+    function restoreCurrentSnapshot(records) {
+      if (!restoreHasBusinessData(records)) return null;
+      try {
+        return validateTenantSnapshot({ backupFormat: tenantSnapshotConstants.backupFormat,
+          backupFormatVersion: tenantSnapshotConstants.backupFormatVersion, appDataSchemaVersion: constants.databaseVersion,
+          tenantId, createdAt: new Date().toISOString(), stores: records }, tenantId).snapshot;
+      } catch (cause) {
+        throw new PersistenceError("RESTORE_CURRENT_INVALID", "Der aktuelle Datenbestand kann nicht vollständig gesichert werden. Eine Wiederherstellung darüber ist gesperrt. Bitte prüfe die lokale Datenintegrität oder verwende ein leeres Zielgerät.", cause);
+      }
+    }
+
+    function restoreSafetyContents(snapshot) {
+      const stores = cloneSafe(snapshot.stores);
+      delete stores.settings.updatedAt;
+      if (stores.settings.backupReminder) {
+        for (const key of ["baselineAt", "lastSuccessfulAt", "snoozedUntil"]) delete stores.settings.backupReminder[key];
+      }
+      return stores;
+    }
+
+    function confirmRestoreSafetyBackup(snapshotInput) {
+      const snapshot = validateTenantSnapshot(snapshotInput, tenantId).snapshot;
+      const confirmation = Object.freeze({});
+      restoreSafetyConfirmations.set(confirmation, restoreSafetyContents(snapshot));
+      return confirmation;
+    }
+
+    function assertRestorePreservesBusiness(current, target, persistedSettings = null) {
+      const fail = () => { throw new PersistenceError("RESTORE_DATA_LOSS", "Diese Sicherung würde vorhandene Geschäftsvorfälle verändern oder entfernen oder Nummernstände zurücksetzen. Die Wiederherstellung ist gesperrt. Es wurden keine Daten verändert."); };
+      const profiles = current?.stores.settings.companies || (persistedSettings?.companies || []).filter(profile => {
+        const numbering = profile.receiptSettings?.numbering;
+        return receiptNumberTypes.some(type => Object.values(numbering?.nextSequences?.[type] || {})
+          .some(sequence => sequence > (numbering?.startSequences?.[type] || 1)));
+      });
+      profiles.forEach(profile => {
+        const next = target.stores.settings.companies.find(entry => entry.id === profile.id);
+        if (!next) fail();
+        const numbering = profile.receiptSettings.numbering;
+        const nextNumbering = next.receiptSettings.numbering;
+        if (numbering.mode !== nextNumbering.mode || numbering.profileCode !== nextNumbering.profileCode) fail();
+        receiptNumberTypes.forEach(type => {
+          Object.entries(numbering.nextSequences[type]).forEach(([year, sequence]) => {
+            if ((nextNumbering.nextSequences[type]?.[year] || 0) < sequence) fail();
+          });
+        });
+      });
+      if (!current) return;
+      const without = (entry, keys) => {
+        const copy = cloneSafe(entry);
+        keys.forEach(key => { delete copy[key]; });
+        return copy;
+      };
+      const prefix = (before = [], after = []) => before.length <= after.length
+        && before.every((entry, index) => sameSerializableValue(entry, after[index]));
+      const contains = (before = [], after = []) => before.every(entry => after.some(next => sameSerializableValue(entry, next)));
+      current.stores.receipts.receipts.forEach(receipt => {
+        const next = target.stores.receipts.receipts.find(entry => entry.id === receipt.id);
+        const mutable = ["updatedAt", "status", "paymentStatus", "paymentMethod", "payment", "paymentRecordedAt",
+          "paymentEvents", "activities", "activity", "references"];
+        if (!next || !sameSerializableValue(without(receipt, mutable), without(next, mutable))
+          || !prefix(receipt.activities, next.activities) || !prefix(receipt.paymentEvents, next.paymentEvents)
+          || receipt.references.originalReceiptId !== next.references.originalReceiptId
+          || receipt.references.originalReceiptNumber !== next.references.originalReceiptNumber
+          || !contains(receipt.references.correctionIds, next.references.correctionIds)
+          || !contains(receipt.references.correctionNumbers, next.references.correctionNumbers)
+          || (receipt.paymentStatus === "paid" && (next.paymentStatus !== "paid" || receipt.paymentMethod !== next.paymentMethod
+            || receipt.paymentRecordedAt !== next.paymentRecordedAt))
+          || !({ completed: ["completed", "partially-credited", "credited", "cancelled"], "partially-credited": ["partially-credited", "credited", "cancelled"],
+            credited: ["credited"], cancelled: ["cancelled"] }[receipt.status] || [receipt.status]).includes(next.status)) fail();
+      });
+      current.stores.vouchers.vouchers.forEach(voucher => {
+        const next = target.stores.vouchers.vouchers.find(entry => entry.id === voucher.id);
+        const mutable = ["updatedAt", "history", "status", "currentValue", "currentValueCents", "redemptionReferences", "redemptionReceipts", "cancellationReceiptId"];
+        if (!next || !sameSerializableValue(without(voucher, mutable), without(next, mutable))
+          || !prefix(voucher.history, next.history) || !contains(voucher.redemptionReferences, next.redemptionReferences)
+          || !contains(voucher.redemptionReceipts, next.redemptionReceipts)
+          || voucher.cancellationReceiptId && voucher.cancellationReceiptId !== next.cancellationReceiptId
+          || voucher.status === "cancelled" && next.status !== "cancelled") fail();
+      });
+      for (const [store, key] of [["prescriptions", "prescriptions"], ["treatmentRecords", "treatmentRecords"]]) {
+        current.stores[store][key].forEach(entry => {
+          const next = target.stores[store][key].find(candidate => candidate.id === entry.id);
+          if (!next || !sameSerializableValue(without(entry, ["updatedAt"]), without(next, ["updatedAt"]))) fail();
+        });
+      }
+    }
+
+    function inspectRestoreSafety(snapshotInput) {
+      const target = validateTenantSnapshot(snapshotInput, tenantId).snapshot;
+      return queued(async () => {
+        const candidate = await readTenantSnapshotCandidate();
+        const current = restoreCurrentSnapshot(candidate.stores);
+        assertRestorePreservesBusiness(current, target, candidate.stores.settings);
+        return { requiresSafetyBackup: Boolean(current) };
+      });
+    }
+
     function restoreTenantSnapshot(snapshotInput, options = {}) {
       const validated = validateTenantSnapshot(snapshotInput, tenantId);
       return queued(async () => {
@@ -8475,40 +8609,47 @@
                 };
               }
             };
-            storeNames.slice(1).forEach((currentStoreName, offset) => {
-              const index = offset + 1;
-              writeStore(currentStoreName, index, restoredRecords[recordKeys[index]]);
+            const currentRecords = {};
+            let ready = 0;
+            storeNames.forEach((currentStoreName, index) => {
+              const request = transaction.objectStore(currentStoreName).get(tenantId);
+              request.onerror = () => {
+                if (!failure) failure = new PersistenceError("BACKUP_RESTORE_FAILED", "Der aktuelle Datenbestand konnte vor der Wiederherstellung nicht vollständig geprüft werden.", request.error);
+                try { transaction.abort(); } catch {}
+              };
+              request.onsuccess = () => {
+                currentRecords[recordKeys[index]] = request.result || null;
+                if (++ready !== storeNames.length) return;
+                try {
+                  // Recheck under the same write lock as all seven puts: no preview/restore race.
+                  const current = restoreCurrentSnapshot(currentRecords);
+                  assertRestorePreservesBusiness(current, validated.snapshot, currentRecords.settings);
+                  if (current && !sameSerializableValue(restoreSafetyConfirmations.get(options.safetyConfirmation), restoreSafetyContents(current))) {
+                    throw new PersistenceError("RESTORE_SAFETY_REQUIRED", "Bitte erstelle das Sicherheitsbackup des aktuellen Datenstands und gib es ausdrücklich zum Speichern oder Teilen aus. Nach zwischenzeitlichen Änderungen ist eine neue Sicherung erforderlich.");
+                  }
+                  const currentReminder = normalizeBackupReminder(
+                    currentRecords.settings?.backupReminder,
+                    null,
+                    new Date().toISOString()
+                  );
+                  const restoredReminder = normalizeBackupReminder(
+                    restoredRecords.settings.backupReminder,
+                    currentReminder,
+                    currentReminder.baselineAt
+                  );
+                  restoredRecords.settings.backupReminder = {
+                    ...currentReminder,
+                    interval: restoredReminder.interval
+                  };
+                  storeNames.forEach((name, storeIndex) => writeStore(name, storeIndex, restoredRecords[recordKeys[storeIndex]]));
+                } catch (error) {
+                  failure = error instanceof PersistenceError
+                    ? error
+                    : new PersistenceError("BACKUP_RESTORE_FAILED", "Der lokale Sicherungsstatus konnte nicht erhalten werden.", error);
+                  transaction.abort();
+                }
+              };
             });
-            const settingsStore = transaction.objectStore(storeName);
-            const currentSettingsRequest = settingsStore.get(tenantId);
-            currentSettingsRequest.onerror = () => {
-              if (!failure) failure = new PersistenceError("BACKUP_RESTORE_FAILED", "Der lokale Sicherungsstatus konnte vor der Wiederherstellung nicht gelesen werden.", currentSettingsRequest.error);
-              try { transaction.abort(); } catch {}
-            };
-            currentSettingsRequest.onsuccess = () => {
-              try {
-                const currentReminder = normalizeBackupReminder(
-                  currentSettingsRequest.result?.backupReminder,
-                  null,
-                  new Date().toISOString()
-                );
-                const restoredReminder = normalizeBackupReminder(
-                  restoredRecords.settings.backupReminder,
-                  currentReminder,
-                  currentReminder.baselineAt
-                );
-                restoredRecords.settings.backupReminder = {
-                  ...currentReminder,
-                  interval: restoredReminder.interval
-                };
-                writeStore(storeName, 0, restoredRecords.settings);
-              } catch (error) {
-                failure = error instanceof PersistenceError
-                  ? error
-                  : new PersistenceError("BACKUP_RESTORE_FAILED", "Der lokale Sicherungsstatus konnte nicht erhalten werden.", error);
-                transaction.abort();
-              }
-            };
           } catch (cause) {
             reject(new PersistenceError("BACKUP_RESTORE_FAILED", "Die Wiederherstellung konnte nicht gestartet werden. Der bisherige Datenstand bleibt erhalten.", cause));
             return;
@@ -8529,6 +8670,7 @@
           };
         });
         const resultRecords = cloneSafe(restoredRecords);
+        if (options.safetyConfirmation) restoreSafetyConfirmations.delete(options.safetyConfirmation);
         const resultSnapshot = cloneSafe({ ...validated.snapshot, stores: restoredRecords });
         attachLegacySettingsAliases(resultRecords.settings);
         attachLegacySettingsAliases(resultSnapshot.stores.settings);
@@ -8579,6 +8721,8 @@
       validateVoucherReceiptInvariant,
       inspectVoucherReceiptInvariant,
       restoreTenantSnapshot,
+      inspectRestoreSafety,
+      confirmRestoreSafetyBackup,
       closeDatabase,
       tenantId
     });
@@ -8587,6 +8731,10 @@
   // Capture the existing install defaults before app.js turns PROTOTYPE_DATA
   // into its mutable runtime projection. Never seed a new profile from it later.
   const neutralCompanyDefaults = globalThis.PROTOTYPE_DATA ? cloneSafe({
+    company: globalThis.PROTOTYPE_DATA.company,
+    businessAreas: globalThis.PROTOTYPE_DATA.businessAreas,
+    serviceLocations: globalThis.PROTOTYPE_DATA.serviceLocations,
+    userDisplayName: globalThis.PROTOTYPE_DATA.users?.[0]?.displayName,
     receiptSettings: globalThis.PROTOTYPE_DATA.receiptSettings,
     paymentChoices: globalThis.PROTOTYPE_DATA.paymentChoices,
     taxSettings: globalThis.PROTOTYPE_DATA.taxSettings

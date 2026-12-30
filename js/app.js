@@ -173,6 +173,7 @@
     backupRestoreFilename: "",
     backupRestoreSummary: null,
     backupSafetyCreated: false,
+    backupRestoreRequiresSafety: false,
     integrityDiagnostic: null,
     integrityDiagnosticBusy: false,
     integrityRepairBusy: false,
@@ -194,6 +195,8 @@
   let pendingRestoreFile = null;
   let pendingRestoreSnapshot = null;
   let pendingBackupOutput = null;
+  let pendingBackupOutputForm = null;
+  let pendingRestoreSafetyConfirmation = null;
   let backupCreationEpoch = 0;
   const publicDocumentCache = new Map();
   const documentPdfFileCache = new Map();
@@ -5527,6 +5530,8 @@
     state.backupRestoreFilename = "";
     state.backupRestoreSummary = null;
     state.backupSafetyCreated = false;
+    pendingRestoreSafetyConfirmation = null;
+    state.backupRestoreRequiresSafety = false;
     state.integrityDiagnostic = null;
     state.integrityDiagnosticBusy = false;
     state.integrityRepairBusy = false;
@@ -5609,6 +5614,11 @@
 
   function discardPendingBackupOutput() {
     pendingBackupOutput = null;
+    pendingBackupOutputForm = null;
+    for (const id of ["backupCreateForm", "backupSafetyForm"]) {
+      const form = document.getElementById(id);
+      if (form) removeBackupOutputActions(form);
+    }
     backupCreationEpoch += 1;
   }
 
@@ -5621,13 +5631,13 @@
   function setBackupCreateFormBusy(form, busy) {
     Array.from(form?.elements || []).forEach(control => { control.disabled = busy; });
     const submit = form?.querySelector('button[type="submit"]');
-    if (submit) submit.textContent = busy ? "Sicherung wird erstellt …" : "Sicherung erstellen";
+    if (submit) submit.textContent = busy ? "Sicherung wird erstellt …" : form.id === "backupSafetyForm" ? "Sicherheitsbackup vorbereiten" : "Sicherung erstellen";
   }
 
   function showBackupCreateNotice(form, message, isError) {
     state.backupNotice = message;
     state.backupNoticeIsError = isError;
-    let notice = mainContent.querySelector(".backup-page > .settings-save-notice");
+    let notice = mainContent.querySelector(".backup-page .settings-save-notice");
     if (!notice) {
       notice = document.createElement("div");
       form.before(notice);
@@ -5659,14 +5669,20 @@
   }
 
   function attachBackupCreateBehavior() {
-    const form = document.getElementById("backupCreateForm");
-    form?.addEventListener("input", () => {
-      const hadPreparedOutput = Boolean(pendingBackupOutput);
-      // Auch während eines Systemdialogs machen neue Eingaben dessen Ergebnis ungültig.
-      discardPendingBackupOutput();
-      removeBackupOutputActions(form);
-      if (hadPreparedOutput) showBackupCreateNotice(form, "Das Sicherungskennwort wurde geändert. Bitte erstelle die Sicherung erneut.", false);
-    });
+    for (const id of ["backupCreateForm", "backupSafetyForm"]) {
+      const form = document.getElementById(id);
+      form?.addEventListener("input", () => {
+        const hadPreparedOutput = Boolean(pendingBackupOutput);
+        // Auch während eines Systemdialogs machen neue Eingaben dessen Ergebnis ungültig.
+        discardPendingBackupOutput();
+        if (id === "backupSafetyForm") {
+          pendingRestoreSafetyConfirmation = null;
+          state.backupSafetyCreated = false;
+        }
+        removeBackupOutputActions(form);
+        if (hadPreparedOutput) showBackupCreateNotice(form, "Das Sicherungskennwort wurde geändert. Bitte erstelle die Sicherung erneut.", false);
+      });
+    }
   }
 
   function backupIntervalSettingsMarkup() {
@@ -5737,26 +5753,28 @@
       return `<article class="backup-preview" aria-label="Inhalt der geprüften Sicherung">
           <div class="backup-preview-head"><span aria-hidden="true">✓</span><div><strong>Sicherung vollständig geprüft</strong><small>${escapeHtml(state.backupRestoreFilename)}</small></div></div>
           <dl>
-            <div><dt>Unternehmen</dt><dd class="backup-company-identity">${backupCompany.name ? `<strong>${escapeHtml(backupCompany.name)}</strong><small>${escapeHtml(backupCompany.owner)}</small>` : `<strong>${escapeHtml(backupCompany.owner || "Nicht angegeben")}</strong>`}</dd></div>
+            <div><dt>Alle enthaltenen Unternehmen</dt><dd class="backup-company-identity">${(summary.companyProfiles || [{ name: backupCompany.name, owner: backupCompany.owner }]).map(company => `<strong>${escapeHtml(company.name || company.owner || "Nicht angegeben")}</strong>${company.name ? `<small>${escapeHtml(company.owner)}</small>` : ""}`).join("")}</dd></div>
             <div><dt>Erstellungsdatum</dt><dd>${escapeHtml(localBackupDate(summary.createdAt))}</dd></div>
             <div><dt>Geschäftsbereiche</dt><dd>${summary.businessAreas}</dd></div>
             <div><dt>Kunden</dt><dd>${summary.customers}</dd></div>
             <div><dt>Belege</dt><dd>${summary.receipts}</dd></div>
             <div><dt>Gutscheine</dt><dd>${summary.vouchers}</dd></div>
+            <div><dt>Rezepte</dt><dd>${summary.prescriptions}</dd></div>
+            <div><dt>Behandlungsdokumentationen</dt><dd>${summary.treatmentRecords}</dd></div>
           </dl>
         </article>
-        <section class="backup-safety-card">
-          <div><strong>${state.backupSafetyCreated ? "✓ Aktueller Stand wurde gesichert" : "Aktuellen Stand zuerst sichern"}</strong><p>Empfohlen: Lade vor dem Überschreiben eine neue verschlüsselte Sicherung des jetzigen Datenstands herunter.</p></div>
+        ${state.backupRestoreRequiresSafety ? `<section class="backup-safety-card">
+          <div><strong>${state.backupSafetyCreated ? "✓ Sicherheitsbackup zum Speichern oder Teilen übergeben" : "Aktuellen Stand zuerst sichern"}</strong><p>Vor der Wiederherstellung ist ein Sicherheitsbackup erforderlich. FRECKA kann nicht prüfen, ob dein Gerät die Datei tatsächlich gespeichert hat. Bewahre sie außerhalb von FRECKA auf.</p></div>
           ${state.backupSafetyCreated ? "" : `<form id="backupSafetyForm" class="backup-inline-form">
             <label class="setting-field full"><span>Neues Sicherungskennwort</span><input name="passphrase" type="password" autocomplete="new-password" minlength="${backup?.constants?.minimumPassphraseLength || 12}" maxlength="1024" required></label>
             <label class="setting-field full"><span>Sicherungskennwort wiederholen</span><input name="passphraseConfirm" type="password" autocomplete="new-password" minlength="${backup?.constants?.minimumPassphraseLength || 12}" maxlength="1024" required></label>
-            <button class="button button-secondary" type="submit" ${state.backupBusy ? "disabled" : ""}>Sicherheitsbackup herunterladen</button>
+            <button class="button button-secondary" type="submit" ${state.backupBusy ? "disabled" : ""}>Sicherheitsbackup vorbereiten</button>
           </form>`}
-        </section>
+        </section>` : `<p>Auf diesem Ziel sind keine gespeicherten Geschäftsvorfälle vorhanden. Wiederhergestellt wird nur der Sicherungsstand. Gleiche mögliche spätere Belege, Zahlungen und Gutscheinbewegungen vor der Weiterarbeit mit deinen übrigen Unterlagen ab. Verwende nicht parallel einen abweichenden Datenstand auf einem anderen Gerät.</p>`}
         <form id="backupRestoreConfirmForm" class="backup-restore-confirm">
-          <div class="backup-destructive-warning"><strong>Lokale Daten werden vollständig ersetzt</strong><p>Einstellungen, Katalog, Kunden, Belege und Gutscheine dieses Betriebs werden gemeinsam überschrieben. Bei einem Fehler bleibt der bisherige Stand unverändert.</p></div>
+          <div class="backup-destructive-warning"><strong>Lokale Daten aller Unternehmen werden vollständig ersetzt</strong><p>Einstellungen, Katalog, Kunden, Belege, Gutscheine, Rezepte und Behandlungsdokumentation werden gemeinsam überschrieben. Es erfolgt keine Zusammenführung. Vorhandene Geschäftsvorfälle und Nummernstände dürfen nicht zurückgesetzt werden. Bei einem Fehler bleibt der bisherige Stand unverändert.</p></div>
           <label><input name="restoreConfirmed" type="checkbox" required><span>Ich möchte die geprüfte Sicherung jetzt vollständig wiederherstellen.</span></label>
-          <button class="button button-danger" type="submit" ${state.backupBusy ? "disabled" : ""}>${state.backupBusy ? "Wird wiederhergestellt …" : "Sicherung wiederherstellen"}</button>
+          <button class="button button-danger" type="submit" ${state.backupBusy || state.backupRestoreRequiresSafety && !state.backupSafetyCreated ? "disabled" : ""}>${state.backupBusy ? "Wird wiederhergestellt …" : "Sicherung wiederherstellen"}</button>
           <button class="button button-ghost" type="button" data-action="backup-restore-cancel">Abbrechen</button>
         </form>`;
     }
@@ -5777,6 +5795,7 @@
       state.backupRestoreFilename = file.name;
       state.backupRestoreSummary = null;
       state.backupSafetyCreated = false;
+      pendingRestoreSafetyConfirmation = null;
       state.backupNotice = "";
       state.backupNoticeIsError = false;
       renderSettingsBackup();
@@ -8337,9 +8356,9 @@
       return;
     }
     if (action === "backup-output-ready" || action === "backup-output-save") {
-      const form = document.getElementById("backupCreateForm");
       const button = event.target.closest('[data-action="backup-output-ready"], [data-action="backup-output-save"]');
-      if (!form || !button || !pendingBackupOutput) return;
+      const form = button?.form;
+      if (!form?.isConnected || form !== pendingBackupOutputForm || !pendingBackupOutput) return;
       const prepared = pendingBackupOutput;
       discardPendingBackupOutput();
       const outputEpoch = backupCreationEpoch;
@@ -8353,6 +8372,7 @@
         if (!isCurrentBackupCreation(outputEpoch, form)) return;
         if (result.status === "cancelled") {
           pendingBackupOutput = prepared;
+          pendingBackupOutputForm = form;
           showBackupShareAction(form);
           showBackupCreateNotice(form, "Das Teilen wurde abgebrochen. Es wurde keine Sicherungsdatei gespeichert.", false);
           return;
@@ -8360,6 +8380,7 @@
         if (result.status === "fallback-required" || result.status === "unsupported") {
           recordBackupFailure("output", result);
           pendingBackupOutput = prepared;
+          pendingBackupOutputForm = form;
           showBackupShareAction(form, { saveOnly: true });
           showBackupCreateNotice(form, "Die vorbereitete Sicherung konnte nicht direkt geteilt werden. Tippe auf „Auf Gerät speichern“, um sie stattdessen herunterzuladen.", false);
           return;
@@ -8367,6 +8388,10 @@
         if (!["shared", "downloaded"].includes(result.status)) throw new Error("Backup output failed");
         const reminderRecorded = await recordSuccessfulBackup();
         if (!isCurrentBackupCreation(outputEpoch, form)) return;
+        if (prepared.purpose === "restore-safety") {
+          pendingRestoreSafetyConfirmation = persistence.confirmRestoreSafetyBackup(prepared.sourceSnapshot);
+          state.backupSafetyCreated = true;
+        }
         state.backupNotice = result.status === "shared"
           ? "Die verschlüsselte Gesamtsicherung wurde an den Teilen-Dialog übergeben."
           : "Die verschlüsselte Gesamtsicherung wurde zum Speichern bereitgestellt.";
@@ -8377,6 +8402,7 @@
         recordBackupFailure("output", error);
         if (isCurrentBackupCreation(outputEpoch, form)) {
           pendingBackupOutput = prepared;
+          pendingBackupOutputForm = form;
           showBackupShareAction(form, { saveOnly: true });
           const saving = action === "backup-output-save"
             || error?.code?.startsWith("SHARE_DOWNLOAD_")
@@ -8776,9 +8802,13 @@
       renderSettingsExport();
       return;
     }
-    const backupCreateForm = event.target.closest("#backupCreateForm");
+    const backupCreateForm = event.target.closest("#backupCreateForm, #backupSafetyForm");
     if (backupCreateForm) {
       event.preventDefault();
+      if (backupCreateForm.id === "backupSafetyForm") {
+        pendingRestoreSafetyConfirmation = null;
+        state.backupSafetyCreated = false;
+      }
       discardPendingBackupOutput();
       const creationEpoch = backupCreationEpoch;
       const formData = new FormData(backupCreateForm);
@@ -8795,12 +8825,16 @@
       setBackupCreateFormBusy(backupCreateForm, true);
       try {
         if (!backup?.createBackup) throw new Error("Backup module unavailable");
+        let sourceSnapshot;
+        const safety = backupCreateForm.id === "backupSafetyForm";
         const prepared = await backup.createBackup({
           passphrase,
-          createSnapshot: currentTenantSnapshot
+          createSnapshot: async () => { sourceSnapshot = await currentTenantSnapshot(); return sourceSnapshot; }
         });
         if (!isCurrentBackupCreation(creationEpoch, backupCreateForm)) return;
-        pendingBackupOutput = prepared;
+        pendingBackupOutput = safety ? { ...prepared, purpose: "restore-safety", sourceSnapshot,
+          filename: backup.backupFilename(sourceSnapshot.createdAt, "vor-wiederherstellung") } : prepared;
+        pendingBackupOutputForm = backupCreateForm;
         showBackupCreateNotice(backupCreateForm, "Die Sicherung ist verschlüsselt vorbereitet. Wähle „Auf Gerät speichern“ oder „Sicherung speichern oder teilen“.", false);
         showBackupShareAction(backupCreateForm);
       } catch (error) {
@@ -8832,17 +8866,23 @@
       }
       state.backupBusy = true;
       state.backupNotice = "";
+      const unlockEpoch = backupCreationEpoch;
+      const unlockFile = pendingRestoreFile;
       renderSettingsBackup();
       try {
         if (!backup?.decryptTenantSnapshot || !persistence?.validateTenantSnapshot) throw new Error("Restore module unavailable");
-        const decryptedSnapshot = await backup.decryptTenantSnapshot(pendingRestoreFile, passphrase);
+        const decryptedSnapshot = await backup.decryptTenantSnapshot(unlockFile, passphrase);
         const validated = persistence.validateTenantSnapshot(decryptedSnapshot);
+        const safety = await persistence.inspectRestoreSafety(validated.snapshot);
+        if (unlockEpoch !== backupCreationEpoch || pendingRestoreFile !== unlockFile || state.route !== "settings-backup") return;
         pendingRestoreSnapshot = validated.snapshot;
+        state.backupRestoreRequiresSafety = safety.requiresSafetyBackup;
         state.backupRestoreSummary = validated.summary;
         state.backupStage = "preview";
         state.backupNotice = "Die Datei wurde entschlüsselt und vollständig geprüft. Noch wurden keine lokalen Daten verändert.";
         state.backupNoticeIsError = false;
       } catch (error) {
+        if (unlockEpoch !== backupCreationEpoch || pendingRestoreFile !== unlockFile || state.route !== "settings-backup") return;
         pendingRestoreSnapshot = null;
         state.backupRestoreSummary = null;
         state.backupStage = "unlock";
@@ -8850,43 +8890,9 @@
         state.backupNotice = persistenceErrorMessage(error, "Die Sicherung konnte nicht geprüft werden.");
         state.backupNoticeIsError = true;
       } finally {
-        state.backupBusy = false;
+        if (unlockEpoch === backupCreationEpoch) state.backupBusy = false;
       }
-      renderSettingsBackup();
-      return;
-    }
-
-    const backupSafetyForm = event.target.closest("#backupSafetyForm");
-    if (backupSafetyForm) {
-      event.preventDefault();
-      const formData = new FormData(backupSafetyForm);
-      const passphrase = String(formData.get("passphrase") || "");
-      const confirmation = String(formData.get("passphraseConfirm") || "");
-      if (passphrase !== confirmation) {
-        state.backupNotice = "Die Sicherungskennwörter für das Sicherheitsbackup stimmen nicht überein.";
-        state.backupNoticeIsError = true;
-        renderSettingsBackup();
-        return;
-      }
-      state.backupBusy = true;
-      state.backupNotice = "";
-      renderSettingsBackup();
-      try {
-        const snapshot = await currentTenantSnapshot();
-        const encrypted = await backup.encryptTenantSnapshot(snapshot, passphrase);
-        backup.downloadBackup(encrypted, backup.backupFilename(snapshot.createdAt, "vor-wiederherstellung"));
-        const reminderRecorded = await recordSuccessfulBackup();
-        state.backupSafetyCreated = true;
-        state.backupNotice = `Der aktuelle Datenstand wurde als verschlüsseltes Sicherheitsbackup zum Download bereitgestellt.${reminderRecorded ? "" : " Der neue Sicherungszeitpunkt konnte lokal nicht gespeichert werden."}`;
-        state.backupNoticeIsError = false;
-      } catch (error) {
-        logPersistenceError("Sicherheitsbackup erstellen fehlgeschlagen", error);
-        state.backupNotice = persistenceErrorMessage(error, "Das Sicherheitsbackup konnte nicht erstellt werden.");
-        state.backupNoticeIsError = true;
-      } finally {
-        state.backupBusy = false;
-      }
-      renderSettingsBackup();
+      if (unlockEpoch === backupCreationEpoch && state.route === "settings-backup") renderSettingsBackup();
       return;
     }
 
@@ -8901,9 +8907,11 @@
       }
       state.backupBusy = true;
       state.backupNotice = "";
+      const restoreEpoch = backupCreationEpoch;
+      const restoreSnapshot = pendingRestoreSnapshot;
       renderSettingsBackup();
       try {
-        const restored = await persistence.restoreTenantSnapshot(pendingRestoreSnapshot);
+        const restored = await persistence.restoreTenantSnapshot(restoreSnapshot, { safetyConfirmation: pendingRestoreSafetyConfirmation });
         applyRestoredTenantRecords(restored.records);
         pendingRestoreFile = null;
         pendingRestoreSnapshot = null;
@@ -8911,16 +8919,36 @@
         state.backupRestoreFilename = "";
         state.backupRestoreSummary = null;
         state.backupSafetyCreated = false;
+        pendingRestoreSafetyConfirmation = null;
         state.backupNotice = "Die Sicherung wurde vollständig wiederhergestellt. FRECKA verwendet jetzt den wiederhergestellten Datenstand.";
         state.backupNoticeIsError = false;
       } catch (error) {
-        logPersistenceError("Sicherung wiederherstellen fehlgeschlagen", error);
-        state.backupNotice = persistenceErrorMessage(error, "Die Wiederherstellung ist fehlgeschlagen. Der bisherige Datenstand bleibt erhalten.");
+        if (restoreEpoch !== backupCreationEpoch || state.route !== "settings-backup") return;
+        if (!["RESTORE_SAFETY_REQUIRED", "RESTORE_DATA_LOSS", "RESTORE_CURRENT_INVALID"].includes(error?.code)) {
+          logPersistenceError("Sicherung wiederherstellen fehlgeschlagen", error);
+        }
+        let visibleError = error;
+        if (error?.code === "RESTORE_SAFETY_REQUIRED") {
+          state.backupSafetyCreated = false;
+          pendingRestoreSafetyConfirmation = null;
+          try {
+            const safety = await persistence.inspectRestoreSafety(restoreSnapshot);
+            if (restoreEpoch !== backupCreationEpoch || state.route !== "settings-backup" || pendingRestoreSnapshot !== restoreSnapshot) return;
+            state.backupRestoreRequiresSafety = safety.requiresSafetyBackup;
+          } catch (refreshError) {
+            if (restoreEpoch !== backupCreationEpoch || state.route !== "settings-backup") return;
+            visibleError = refreshError;
+            pendingRestoreSnapshot = null;
+            state.backupRestoreSummary = null;
+            state.backupStage = "unlock";
+          }
+        }
+        state.backupNotice = persistenceErrorMessage(visibleError, "Die Wiederherstellung ist fehlgeschlagen. Der bisherige Datenstand bleibt erhalten.");
         state.backupNoticeIsError = true;
       } finally {
-        state.backupBusy = false;
+        if (restoreEpoch === backupCreationEpoch) state.backupBusy = false;
       }
-      renderSettingsBackup();
+      if (restoreEpoch === backupCreationEpoch && state.route === "settings-backup") renderSettingsBackup();
       return;
     }
 

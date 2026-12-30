@@ -5,6 +5,22 @@
 **Backupformat:** 1
 **Geltungsbereich:** Vollständiger lokaler Datenstand eines Mandanten
 
+## COMPLIANCE-006 – Restore-Verlustschutz und Sicherheitsbackup
+
+Restore bleibt ein vollständiger Ersatz, kein Merge. Vorhandene Belege dürfen weder fehlen noch in ihren gespeicherten Inhalten widersprüchlich ersetzt werden. Bestätigte Aktivitäten, Zahlungen und Korrekturreferenzen sowie Gutscheinhistorien dürfen nur unverändert erhalten oder nachvollziehbar fortgeführt werden. Bereits bekannte Einlösungen und Stornos dürfen nicht verschwinden. Vorhandene Rezept- und Behandlungsdatensätze werden ebenfalls gegen Verlust oder abweichenden Ersatz geschützt. Nummernstände werden für alle vorhandenen Unternehmen, Belegtypen und Jahre geprüft, einschließlich bekannter Zähler ohne verbliebene Belege. Ein Snapshotdatum allein ist kein Vertrauensanker.
+
+`inspectRestoreSafety(snapshot)` liefert die reine Vorprüfung. `restoreTenantSnapshot` wiederholt Verlustschutz, Konsistenzprüfung und Sicherheitsbackup-Abgleich innerhalb derselben sieben Stores umfassenden Readwrite-Transaktion vor dem ersten Put. Änderungen seit Vorschau oder Sicherheitsbackup können den Restore deshalb sperren. Es gibt weder automatische Zusammenführung noch Zählerreparatur oder Überschreib-Ausnahme für inkonsistente aktuelle Geschäftsdaten.
+
+Ein vorhandener konsistenter Fachbestand erfordert vor Restore eine ausdrückliche Ausgabe seines aktuellen verschlüsselten Sicherheitsbackups. Dafür wird derselbe Ablauf wie für normale Sicherungen verwendet: vorbereiten, dann separat speichern oder teilen. Vorbereitung, Share-Abbruch, Ausgabe-Fehler, veraltete Eingaben oder Navigation geben keinen Restore frei und starten keinen späteren automatischen Dateidialog. Fehlgeschlagene Vorbereitung und Ausgabe erhalten die Kennworteingaben. Die Erfolgsmeldung bestätigt nur die Übergabe zum Speichern/Teilen, niemals die tatsächliche Dateispeicherung.
+
+Nach erfolgreicher Ausgabe erzeugt `confirmRestoreSafetyBackup(snapshot)` eine einmalige, nur sitzungsbezogene Bestätigung. Sie ist an den gesicherten Fachbestand gebunden und nicht Teil von Datenbank, Backup oder Export. Nur operative Reminder-Zeitpunkte und der dadurch geänderte Settings-Zeitstempel sind vom Vergleich ausgenommen. Andere zwischenzeitliche Änderungen erfordern ein neues Sicherheitsbackup. Dies ist ein UI-/API-Vertrag, kein kryptografischer Beweis für einen gespeicherten Datenträger.
+
+Auf einem leeren Ziel ohne gespeicherte Fachdatensätze bleiben historische Vollrestores möglich. Nur unveränderte neutrale Installationsdefaults gelten als leer; bereits eingerichtete Unternehmensdaten und begonnene oder abgeschlossene Einrichtung verlangen auch ohne Belege ein Sicherheitsbackup. Bekannte verbrauchte Nummernstände bleiben ebenfalls geschützt. FRECKA kann auf einem Ersatzgerät keine fehlenden späteren Vorgänge anderer Geräte erkennen. Die Oberfläche verlangt daher den Abgleich späterer Belege, Zahlungen und Gutscheinbewegungen vor der Weiterarbeit und warnt vor parallelen abweichenden Gerätebeständen. Die Vorschau nennt alle enthaltenen Unternehmensprofile und ausdrücklich auch Rezepte und Behandlungsdokumentation.
+
+Vorbereitete Ausgaben sind ausschließlich an ihr konkretes Formular gebunden. Ein Wechsel oder neue Eingaben entfernen veraltete Ausgabeknöpfe beider Backupformulare; ein fremder oder abgetrennter Knopf kann weder Dateien ausgeben noch den Restore freigeben. Verlangt die atomare Prüfung nach zwischenzeitlichen Änderungen erstmals ein Sicherheitsbackup, wird die Voraussetzung erneut read-only ermittelt und das Sicherheitsbackup-Formular bei gesperrtem Restore angezeigt. Ergibt die erneute Prüfung dagegen Verlustgefahr oder einen inkonsistenten Bestand, bleibt der Vorgang gesperrt.
+
+Dieser Teilblock implementiert kein revisionssicheres Archiv, keinen allgemeinen Änderungsnachweis und keinen produktiven Entwickler-Reset-Schutz. Diese übrigen COMPLIANCE-006-Punkte bleiben offen. Schema 9, Backupformat 1, Kryptographie, Lizenzruntime und bestehende Exportformate bleiben unverändert.
+
 ## Zweck und Grenzen
 
 FRECKA erstellt eine manuell ausgelöste, verschlüsselte Gesamtsicherung aller dauerhaft gespeicherten Geschäftsdaten. Verschlüsselung und Entschlüsselung erfolgen ausschließlich im Browser auf dem Endgerät. Die Datei wird weder an FRECKA noch an einen Server übertragen; Ziel und weitere Aufbewahrung bestimmt allein der Nutzer.
@@ -50,7 +66,7 @@ Der verschlüsselte Payload ist ein JSON-Objekt mit:
 
 PODOLOGY-002 ergänzt keine zweite Sicherungsstruktur: unveränderliche Rezeptzuordnungen liegen innerhalb der bereits gesicherten Ursprungsbelege. Die Snapshotvalidierung prüft ihre Rezept-, Kunden- und Geschäftsbereichsreferenzen sowie die aus Belegen und Vollstornos abgeleitete Nutzung. Alte Belege ohne Zuordnung bleiben gültig. PODOLOGY-004 darf nach Restore im lokalen Kundendokument ausschließlich das gesicherte Rezeptdatum aus dieser historischen Zuordnung anzeigen. Reguläre Exporte, Steuerberater-PDFs, QR und Public Viewer projizieren den Zuordnungssnapshot weiterhin nicht.
 
-Die verschlüsselte Gesamtsicherung enthält damit besonders sensible Rezeptinhalte. Nur der bewusst ausgelöste Vollrestore übernimmt sie; reguläre CSV-/ZIP-Exporte enthalten sie nicht. Ein älteres Backup ersetzt auch den aktuellen Rezeptbestand durch seinen damals leeren Bestand, es ist kein Merge. Ab Schema 7 ist ein fehlender Rezeptstore ein Fehler. Siehe [Rezeptverwaltung](prescriptions.md).
+Die verschlüsselte Gesamtsicherung enthält damit besonders sensible Rezeptinhalte. Nur der bewusst ausgelöste Vollrestore übernimmt sie; reguläre CSV-/ZIP-Exporte enthalten sie nicht. Ein historisches Backup ohne Rezeptbestand stellt auf einem leeren Ziel einen leeren Bestand her; vorhandene spätere Rezepte dürfen seit COMPLIANCE-006 dadurch nicht entfernt werden. Es ist kein Merge. Ab Schema 7 ist ein fehlender Rezeptstore ein Fehler. Siehe [Rezeptverwaltung](prescriptions.md).
 
 PODOLOGY-003 ergänzt keine zweite Sicherungsstruktur. Behandlungsdatensätze liegen ausschließlich im eigenen Fachstore; ihre Vorlagen liegen innerhalb der bereits gesicherten Einstellungen. Ein Schema-5/6/7-Backup erhält bei erfolgreicher Prüfung einen leeren Behandlungsbestand, ab Schema 8 ist `treatmentRecords` Pflicht. Restore ersetzt alle sieben Fachstores atomar. PODOLOGY-004 rekonstruiert nach Restore den lokalen Kundenpflegehinweis nur aus dem exakt referenzierten historischen Behandlungsdatensatz. Interne Dokumentation bleibt ausgeschlossen; reguläre Exporte, Steuerberater-PDF, QR, Public Viewer und Diagnoseausgaben erhalten weder Pflegehinweis noch Rezeptdatum. Siehe [Behandlungsdokumentation](treatment-documentation.md).
 
@@ -185,7 +201,7 @@ Die für einen ausdrücklichen lokalen Download angelegte Objekt-URL bleibt für
 4. Das Sicherungskennwort wird ausschließlich für diesen Entschlüsselungsvorgang gelesen.
 5. FRECKA entschlüsselt und vollvalidiert die Datei, ohne Daten zu verändern.
 6. Die Vorschau zeigt Erstellungsdatum, Unternehmen sowie Anzahl von Geschäftsbereichen, Kunden, Belegen und Gutscheinen.
-7. Vor dem Überschreiben wird ein verschlüsseltes Sicherheitsbackup des aktuellen Stands angeboten.
+7. Vor dem Überschreiben vorhandener konsistenter Fachdaten ist die ausdrückliche Ausgabe eines aktuellen verschlüsselten Sicherheitsbackups erforderlich. Verlustschutz und Bindung an den aktuellen Stand werden vor dem Schreiben erneut geprüft.
 8. Eine ausdrückliche Bestätigung ist erforderlich.
 9. Alle sieben Fachstores werden atomar ersetzt und der zentrale App-Zustand einschließlich Rezepten und Behandlungsdokumentation wird neu geladen.
 

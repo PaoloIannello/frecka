@@ -4,6 +4,12 @@
 **Geltungsbereich:** Kanonische verwaltbare Unternehmensprofile mit aktivem Arbeitskontext, lokaler Produktivsperre für Zusatzprofile und eng begrenzter buildgebundener Beta-Testfreigabe, profilbezogene Belegnummernkreise, vollständige FRECKA-Einstellungen, lokaler Benutzer und portable Lizenzreferenz, gerätelokale Lizenzruntime, Katalog, gemeinsame Kundenstammdaten, abgeschlossene Belege, offene Zahlungen, Stornos, Gutschriften, Gutscheine, Rezepte und Behandlungsdokumentation
 **Nicht enthalten:** Entwürfe, QR-Grafiken, E-Mail-, Kamera- und Druckstatus, PDF-Dateien sowie eine dauerhafte Ablage von Backup-Dateien
 
+## COMPLIANCE-006 – kontrollierter Vollrestore
+
+`inspectRestoreSafety` prüft den Kandidaten read-only gegen den aktuellen persistierten Fachbestand. Der eigentliche Vollrestore liest vor sämtlichen Puts alle sieben Fachstore-Datensätze unter seiner bestehenden Readwrite-Sperre und wiederholt den Verlustschutz. Fehlende oder abweichende abgeschlossene Vorgänge, zurückgesetzte Gutscheinbewegungen, rückläufige Profil-/Typ-/Jahreszähler und inkonsistente aktuelle Fachbestände sperren den Vorgang ohne Schreibzugriff. Gültige fortgeführte Historien und zusätzliche neue Vorgänge bleiben zulässig; ein Merge oder eine automatische Datenreparatur findet nicht statt.
+
+Bei vorhandenem konsistentem Fachbestand ist zusätzlich eine von `confirmRestoreSafetyBackup` erzeugte, nur im Arbeitsspeicher gültige Bestätigung der ausdrücklichen Sicherheitsbackup-Ausgabe erforderlich. Auch eingerichtete Unternehmensdaten ohne Belege gelten als Fachbestand; nur unveränderte neutrale Installationsdefaults sind ausgenommen. Die Bestätigung bindet den Restore an den tatsächlich vorbereiteten Datenstand, wird nach erfolgreichem Restore verbraucht und ist weder Store noch neues Backupfeld. Reminder-Ausgabezeitpunkte und ihr Settings-Zeitstempel dürfen nach der Ausgabe fortgeschrieben werden; andere Änderungen machen die Bestätigung unbrauchbar. Der Browser kann keine tatsächliche Dateispeicherung bestätigen. Leere Ziele bleiben wiederherstellbar; bereits bekannte Nummernstände werden auch ohne verbliebene Belege nicht zurückgesetzt. Lizenzruntime, Schema und alle Fachformate bleiben unverändert. Details und verbleibende Aufbewahrungsgrenzen: [Backup/Restore](backup-restore.md).
+
 ## COMPLIANCE-005 – ergänzender Korrekturvertrag
 
 ### Verkaufsstorno unbenutzter Gutscheine

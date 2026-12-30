@@ -61,8 +61,9 @@ const lifecycle = section("  function discardPendingBackupOutput", "  function s
 const actions = section("  function removeBackupOutputActions", "  function backupIntervalSettingsMarkup");
 const errorMapping = section("  function backupOutputErrorMessage", "  async function recordSuccessfulBackup");
 
-function harness({ capability = true, errorName = null, shareGate = null, downloadFails = false } = {}) {
+function harness({ capability = true, errorName = null, shareGate = null, downloadFails = false, safety = false } = {}) {
   const observed = { shares: [], downloads: [], notices: [], codes: [], reminders: 0, renders: 0, delays: [], revokes: 0 };
+  const output = safety ? { ...prepared, purpose: "restore-safety", sourceSnapshot: sanitized } : prepared;
   let failDownload = downloadFails;
   const navigator = {};
   if (capability !== "no-share") navigator.share = async payload => {
@@ -80,20 +81,26 @@ function harness({ capability = true, errorName = null, shareGate = null, downlo
     urlApi: { createObjectURL(value) { blob = value; return "blob:backup-test"; }, revokeObjectURL() { observed.revokes++; } },
     setTimeout(callback, delay) { observed.delays.push(delay); callback(); }
   });
-  const form = {
+  const makeForm = id => ({
+    id,
     isConnected: true, buttons: [], listeners: {},
     querySelectorAll() { return this.buttons.slice(); },
-    append(button) { this.buttons.push(button); button.isConnected = true; },
+    append(button) { this.buttons.push(button); button.form = this; button.isConnected = true; },
     addEventListener(type, callback) { this.listeners[type] = callback; }
-  };
+  });
+  const form = makeForm(safety ? "backupSafetyForm" : "backupCreateForm");
+  const otherForm = makeForm(safety ? "backupCreateForm" : "backupSafetyForm");
   const dom = {
-    getElementById: () => form,
+    getElementById: id => [form, otherForm].find(candidate => candidate.id === id),
     createElement() { return { dataset: {}, disabled: false, isConnected: false, remove() {
-      form.buttons = form.buttons.filter(button => button !== this); this.isConnected = false;
+      if (this.form) this.form.buttons = this.form.buttons.filter(button => button !== this);
+      this.form = null; this.isConnected = false;
     } }; }
   };
   const ui = vm.createContext({
-    pendingBackupOutput: prepared, backupCreationEpoch: 0, state: { route: "settings-backup" }, document: dom,
+    pendingBackupOutput: output, pendingBackupOutputForm: form, backupCreationEpoch: 0, pendingRestoreSafetyConfirmation: null,
+    state: { route: "settings-backup", backupSafetyCreated: false }, document: dom,
+    persistence: { confirmRestoreSafetyBackup(value) { assert.equal(value, sanitized); observed.confirmations = (observed.confirmations || 0) + 1; return Object.freeze({}); } },
     backup: {
       deliverBackup: (text, name) => backup.deliverBackup(text, name, { shareService: service }),
       downloadBackup: (text, name) => backup.downloadBackup(text, name, { shareService: service })
@@ -107,7 +114,7 @@ function harness({ capability = true, errorName = null, shareGate = null, downlo
   ui.showBackupShareAction(form);
   ui.attachBackupCreateBehavior();
   return {
-    ui, form, observed,
+    ui, form, otherForm, observed,
     allowDownload() { failDownload = false; },
     click(action) {
       const button = form.buttons.find(item => item.dataset.action === action);
@@ -212,3 +219,45 @@ for (const invalidate of ["input", "navigation", "new-preparation"]) {
 }
 
 console.log("ANDROID-004 Backup-Output-Smoke: PASS (Encryption/File/Restore validation, runtime exclusion, 5 share errors, capability gaps, explicit save, abort, iOS, retry, double-click and stale-result guards)");
+
+for (const options of [{}, { errorName: "AbortError" }, { errorName: "NotAllowedError" }, { downloadFails: true }]) {
+  const h = harness({ safety: true, ...options });
+  await h.click(options.downloadFails ? "backup-output-save" : "backup-output-ready");
+  const success = Object.keys(options).length === 0;
+  assert.equal(Boolean(h.ui.state.backupSafetyCreated), success, "Safety gate does not match explicit successful delivery");
+  assert.equal(h.observed.confirmations || 0, success ? 1 : 0, "Failed output created a restore confirmation");
+  assert.equal(Boolean(h.ui.pendingRestoreSafetyConfirmation), success);
+}
+{
+  let finish;
+  const shareGate = new Promise(resolve => { finish = resolve; });
+  const h = harness({ safety: true, shareGate });
+  const pending = h.click("backup-output-ready");
+  h.ui.state.route = "home";
+  h.form.isConnected = false;
+  finish();
+  await pending;
+  assert.equal(h.observed.confirmations || 0, 0, "Late safety output unlocked a departed restore page");
+  assert.equal(h.ui.state.backupSafetyCreated, false);
+}
+assert(!app.includes("backup.downloadBackup(encrypted"), "Safety preparation still opens a delayed download");
+console.log("COMPLIANCE-006 Safety-Output: PASS (success, abort, share/download failure, navigation, no implicit output)");
+
+for (const safety of [false, true]) {
+  const h = harness({ safety });
+  h.ui.showBackupShareAction(h.otherForm);
+  const wrongButton = h.otherForm.buttons.find(button => button.dataset.action === "backup-output-save");
+  h.ui.event = { target: { closest: () => wrongButton } };
+  await h.ui.exercise("backup-output-save");
+  assert.equal(h.observed.downloads.length, 0, "Foreign form delivered the pending backup");
+  assert.equal(h.observed.confirmations || 0, 0, "Foreign form unlocked restore");
+  assert(h.ui.pendingBackupOutput, "Foreign form consumed the correct backup");
+  h.ui.discardPendingBackupOutput();
+  assert.equal(h.form.buttons.length, 0);
+  assert.equal(h.otherForm.buttons.length, 0, "Stale output buttons survived invalidation");
+  assert.equal(h.ui.pendingBackupOutputForm, null);
+  h.ui.event = { target: { closest: () => wrongButton } };
+  await h.ui.exercise("backup-output-save");
+  assert.equal(h.observed.downloads.length, 0, "Detached button delivered discarded backup");
+}
+console.log("COMPLIANCE-006 Form-Binding: PASS (both directions, stale/detached actions, no foreign delivery or restore unlock)");
