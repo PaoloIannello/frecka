@@ -983,6 +983,9 @@
   }
 
   function logPersistenceError(operation, error) {
+    // Expected refusal of a destructive developer action, not a storage fault.
+    // The existing reset workflow still displays the userMessage as an alert.
+    if (error?.code === "BUSINESS_DATA_RESET_BLOCKED") return;
     console.error(`[FRECKA] ${operation}: ${error?.code || error?.name || "UNKNOWN"}`);
   }
 

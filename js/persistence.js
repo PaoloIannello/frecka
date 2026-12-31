@@ -5963,22 +5963,30 @@
           let transactionFailure = null;
           let transaction;
           try {
-            transaction = database.transaction([storeName, prescriptionsStoreName, treatmentRecordsStoreName], "readwrite");
+            transaction = database.transaction([storeName, prescriptionsStoreName, treatmentRecordsStoreName, receiptsStoreName, vouchersStoreName], "readwrite");
             const prescriptionRequest = transaction.objectStore(prescriptionsStoreName).get(tenantId);
             const treatmentRequest = transaction.objectStore(treatmentRecordsStoreName).get(tenantId);
+            const receiptsRequest = transaction.objectStore(receiptsStoreName).get(tenantId);
+            const vouchersRequest = transaction.objectStore(vouchersStoreName).get(tenantId);
             let ready = 0;
             const completeCheck = () => {
-              if (++ready !== 2) return;
+              if (++ready !== 4) return;
               try {
                 assertPrescriptionResetAllowed(prescriptionRequest.result);
                 assertTreatmentResetAllowed(treatmentRequest.result);
+                assertBusinessResetAllowed(receiptsRequest.result, vouchersRequest.result);
                 transaction.objectStore(storeName).delete(tenantId);
               } catch (error) { transactionFailure = error; transaction.abort(); }
             };
             prescriptionRequest.onsuccess = completeCheck;
             treatmentRequest.onsuccess = completeCheck;
+            receiptsRequest.onsuccess = completeCheck;
+            vouchersRequest.onsuccess = completeCheck;
             prescriptionRequest.onerror = () => { transactionFailure = new PersistenceError("DELETE_FAILED", "Gespeicherte Einstellungen konnten nicht zurückgesetzt werden.", prescriptionRequest.error); };
             treatmentRequest.onerror = () => { transactionFailure = new PersistenceError("DELETE_FAILED", "Gespeicherte Einstellungen konnten nicht zurückgesetzt werden.", treatmentRequest.error); };
+            receiptsRequest.onerror = vouchersRequest.onerror = () => {
+              transactionFailure = new PersistenceError("DELETE_FAILED", "Der vorhandene Geschäftsbestand konnte nicht sicher geprüft werden.");
+            };
           } catch (cause) {
             reject(new PersistenceError("DELETE_FAILED", "Gespeicherte Einstellungen konnten nicht zurückgesetzt werden.", cause));
             return;
@@ -6500,6 +6508,27 @@
         "Zurücksetzen nicht möglich: Vorhandene Behandlungsdokumentation benötigt Kunden und Geschäftsbereiche. Es wurde nichts gelöscht.");
     }
 
+    // Generic writers are not a second completion, payment or correction path.
+    // All stored receipts/vouchers are finalized business records, not drafts.
+    // Compare the supplied entries before normalization can hide a change.
+    function assertGenericBusinessWriteAllowed(existing, requested, key, code) {
+      if ((existing != null && !Array.isArray(existing[key]))
+        || !sameSerializableValue(existing?.[key] || [], requested[key])) {
+        throw new PersistenceError(code,
+          "Abgeschlossene Geschäftsdaten dürfen nur über den vorgesehenen Geschäftsvorgang gespeichert werden. Es wurde nichts verändert.");
+      }
+    }
+
+    function assertBusinessResetAllowed(receipts, vouchers) {
+      if ([[receipts, "receipts", constants.receiptsFormatVersion], [vouchers, "vouchers", constants.vouchersFormatVersion]]
+        .some(([record, key, formatVersion]) => record != null && (
+          record.tenantId !== tenantId || record.formatVersion !== formatVersion
+          || !Array.isArray(record[key]) || record[key].length > 0))) {
+        throw new PersistenceError("BUSINESS_DATA_RESET_BLOCKED",
+          "Zurücksetzen nicht möglich: Es sind abgeschlossene Geschäftsdaten vorhanden. Es wurde nichts gelöscht.");
+      }
+    }
+
     async function readPrescriptions() {
       const database = await openDatabase();
       return new Promise((resolve, reject) => {
@@ -6727,6 +6756,9 @@
                   prescriptions: { prescriptions: [] },
                   treatmentRecords: { treatmentRecords: [] }
                 });
+                assertGenericBusinessWriteAllowed(existing, requestedSnapshot, "receipts", "RECEIPTS_IMMUTABLE");
+                // An unchanged write must not normalize or retimestamp history.
+                if (existing) { writtenRecord = cloneSafe(existing); return; }
                 writtenRecord.updatedAt = new Date().toISOString();
                 const putRequest = store.put(writtenRecord);
                 putRequest.onerror = () => {
@@ -6776,16 +6808,25 @@
           let transactionFailure = null;
           let transaction;
           try {
-            transaction = database.transaction([receiptsStoreName, treatmentRecordsStoreName], "readwrite");
+            transaction = database.transaction([receiptsStoreName, treatmentRecordsStoreName, vouchersStoreName], "readwrite");
             const treatmentRequest = transaction.objectStore(treatmentRecordsStoreName).get(tenantId);
-            treatmentRequest.onsuccess = () => {
+            const receiptsRequest = transaction.objectStore(receiptsStoreName).get(tenantId);
+            const vouchersRequest = transaction.objectStore(vouchersStoreName).get(tenantId);
+            let ready = 0;
+            const completeCheck = () => {
+              if (++ready !== 3) return;
               try {
                 assertTreatmentResetAllowed(treatmentRequest.result);
+                assertBusinessResetAllowed(receiptsRequest.result, vouchersRequest.result);
                 const request = transaction.objectStore(receiptsStoreName).delete(tenantId);
                 request.onerror = () => {
                   transactionFailure = new PersistenceError("RECEIPTS_DELETE_FAILED", "Die gespeicherten Belege konnten nicht zurückgesetzt werden.", request.error);
                 };
               } catch (error) { transactionFailure = error; transaction.abort(); }
+            };
+            treatmentRequest.onsuccess = receiptsRequest.onsuccess = vouchersRequest.onsuccess = completeCheck;
+            receiptsRequest.onerror = vouchersRequest.onerror = () => {
+              transactionFailure = new PersistenceError("RECEIPTS_DELETE_FAILED", "Der vorhandene Geschäftsbestand konnte nicht sicher geprüft werden.");
             };
             treatmentRequest.onerror = () => {
               transactionFailure = new PersistenceError("RECEIPTS_DELETE_FAILED", "Die gespeicherten Belege konnten nicht zurückgesetzt werden.", treatmentRequest.error);
@@ -6867,7 +6908,9 @@
 
     function writeVouchers(record) {
       let requestedSnapshot;
+      let requestedSource;
       try {
+        requestedSource = stripExcludedVouchersData(cloneSerializable(record));
         requestedSnapshot = prepareVouchersRecord(record);
       } catch (error) {
         return Promise.reject(error);
@@ -6936,6 +6979,8 @@
                   prescriptions: { prescriptions: [] },
                   treatmentRecords: { treatmentRecords: [] }
                 });
+                assertGenericBusinessWriteAllowed(existing, requestedSource, "vouchers", "VOUCHERS_IMMUTABLE");
+                if (existing) { writtenRecord = cloneSafe(existing); return; }
                 writtenRecord.updatedAt = new Date().toISOString();
                 const putRequest = store.put(writtenRecord);
                 putRequest.onerror = () => {
@@ -6986,10 +7031,23 @@
           let transactionFailure = null;
           let transaction;
           try {
-            transaction = database.transaction(vouchersStoreName, "readwrite");
-            const request = transaction.objectStore(vouchersStoreName).delete(tenantId);
-            request.onerror = () => {
-              transactionFailure = new PersistenceError("VOUCHERS_DELETE_FAILED", "Die gespeicherten Gutscheine konnten nicht zurückgesetzt werden.", request.error);
+            transaction = database.transaction([vouchersStoreName, receiptsStoreName], "readwrite");
+            const vouchersRequest = transaction.objectStore(vouchersStoreName).get(tenantId);
+            const receiptsRequest = transaction.objectStore(receiptsStoreName).get(tenantId);
+            let ready = 0;
+            const completeCheck = () => {
+              if (++ready !== 2) return;
+              try {
+                assertBusinessResetAllowed(receiptsRequest.result, vouchersRequest.result);
+                const request = transaction.objectStore(vouchersStoreName).delete(tenantId);
+                request.onerror = () => {
+                  transactionFailure = new PersistenceError("VOUCHERS_DELETE_FAILED", "Die gespeicherten Gutscheine konnten nicht zurückgesetzt werden.", request.error);
+                };
+              } catch (error) { transactionFailure = error; transaction.abort(); }
+            };
+            vouchersRequest.onsuccess = receiptsRequest.onsuccess = completeCheck;
+            vouchersRequest.onerror = receiptsRequest.onerror = () => {
+              transactionFailure = new PersistenceError("VOUCHERS_DELETE_FAILED", "Der vorhandene Geschäftsbestand konnte nicht sicher geprüft werden.");
             };
           } catch (cause) {
             reject(new PersistenceError("VOUCHERS_DELETE_FAILED", "Die gespeicherten Gutscheine konnten nicht zurückgesetzt werden.", cause));

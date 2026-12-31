@@ -4,7 +4,13 @@
 
 Vollrestore und Sicherheitsbackup sind gegen den Verlust bereits bekannter Geschäftsvorfälle und die Rücksetzung bekannter Nummernstände abgesichert. Ein inkonsistenter aktueller Fachbestand wird nicht still überschrieben. Vorhandene konsistente Fachdaten verlangen eine aktuelle ausdrücklich ausgegebene Sicherheitskopie; vorbereitet bedeutet weder ausgegeben noch nachweislich auf einem Datenträger gespeichert. Die Prüfung wird direkt vor dem Schreiben atomar wiederholt. Ein leerer Ersatzbestand enthält dagegen kein Wissen über nach dem Backup entstandene Vorgänge anderer Geräte; der erforderliche Abgleich vor Weiterarbeit und die Grenze gegenüber Synchronisation werden ausdrücklich erläutert.
 
-Dies schließt COMPLIANCE-006 nicht insgesamt ab. Langzeitaufbewahrung, allgemeiner Änderungsnachweis, Verfahrensdokumentation und produktiver Entwickler-Reset-Schutz bleiben offen. Kein revisionssicheres Archiv und keine pauschale GoBD- oder Produktivfreigabe. Technischer Vertrag: [Backup/Restore](backup-restore.md).
+Dies schließt COMPLIANCE-006 nicht insgesamt ab. Langzeitaufbewahrung, allgemeiner Änderungsnachweis und Verfahrensdokumentation bleiben offen. Kein revisionssicheres Archiv und keine pauschale GoBD- oder Produktivfreigabe. Technischer Vertrag: [Backup/Restore](backup-restore.md).
+
+### Folgeteilblock: generische Writer und produktive Resets
+
+Die generischen Beleg-/Gutscheinwriter erlauben keine neuen, geänderten oder entfernten abgeschlossenen Geschäftseinträge. Unveränderte Einträge sind No-ops ohne Änderung historischer Zeitstempel; leere Initialisierung bleibt möglich. Zulässige Folgevorgänge verwenden weiterhin ausschließlich ihre bestehenden dedizierten Transaktionen. Settings-, Beleg- und Gutscheinreset sind direkt in der Persistenz-API gesperrt, sobald Belege oder Gutscheine vorhanden sind; Prüfung und mögliche Löschung liegen in derselben Transaktion. Eine Entwickler-URL, Bestätigung im UI oder vermutete Demo-Herkunft umgeht die Sperre nicht. Vorhandene Rezept-/Behandlungssperren bleiben bestehen.
+
+Keine Migration, kein neues Journal und keine Änderung bestehender Geschäftsdaten. Die inhaltliche Notizhistorie wird in diesem Teilblock noch nicht ergänzt. Geräteinhaber können Browserdaten außerhalb der App weiterhin verändern oder löschen; daraus folgt keine Manipulationssicherheitszusage. Vertrag und Prüfgrenzen: [Persistenz](persistence.md#compliance-006--generische-schreibpfade-und-produktive-reset-sperren).
 
 ## COMPLIANCE-005 – bestätigte Rückzahlung eines unbenutzten Gutscheins
 

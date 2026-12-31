@@ -701,12 +701,36 @@
     };
   }
 
+  // Fixture setup only: the production generic writers no longer insert or
+  // rewrite finalized business records. Deliberately corrupt historical data
+  // must be seeded here, never through an exemption in the production API.
+  async function seedBusinessRecordForTest(persistence, key, record) {
+    const database = await persistence.openDatabase();
+    if (database.name === api.constants.databaseName || !database.name.startsWith(testDatabasePrefix)
+      || !["receipts", "vouchers"].includes(key)) throw new Error("Unsichere Geschäftsdaten-Testfixture");
+    const storeName = key === "receipts" ? api.constants.receiptsStoreName : api.constants.vouchersStoreName;
+    const normalized = record == null ? null : (key === "receipts"
+      ? api.normalizeReceiptsRecord(record, record, persistence.tenantId).record
+      : api.normalizeVouchersRecord(record, record, persistence.tenantId).record);
+    if (normalized && normalized.tenantId !== persistence.tenantId) throw new Error("Profilfremde Testfixture");
+    await new Promise((resolve, reject) => {
+      const transaction = database.transaction(storeName, "readwrite");
+      const store = transaction.objectStore(storeName);
+      if (normalized) store.put(clone(normalized));
+      else store.delete(persistence.tenantId);
+      transaction.oncomplete = resolve;
+      transaction.onabort = () => reject(transaction.error || new Error("Geschäftsdaten-Testfixture fehlgeschlagen"));
+      transaction.onerror = () => {};
+    });
+    return clone(normalized);
+  }
+
   async function writeHistoricalDemoRepairSnapshot(persistence, snapshot) {
     await persistence.writeSettings(snapshot.stores.settings);
     await persistence.writeCatalog(snapshot.stores.catalog);
     await persistence.writeCustomers(snapshot.stores.customers);
-    await persistence.writeReceipts(snapshot.stores.receipts);
-    await persistence.writeVouchers(snapshot.stores.vouchers);
+    await seedBusinessRecordForTest(persistence, "receipts", snapshot.stores.receipts);
+    await seedBusinessRecordForTest(persistence, "vouchers", snapshot.stores.vouchers);
   }
 
   async function writeRawSettingsRecord(persistence, settings) {
@@ -2246,8 +2270,8 @@
       { name: "PODOLOGY-003: Ein normaler Gutschein-Einlösungsbeleg schreibt die Behandlung im selben atomaren Abschluss", run: async () => {
         const client = context.makeClient("treatment-voucher-redemption");
         await client.restoreTenantSnapshot(treatmentSnapshot(client.tenantId));
-        await client.writeReceipts(receiptsRecordFixture(client.tenantId));
-        await client.writeVouchers(vouchersRecordFixture(client.tenantId));
+        await seedBusinessRecordForTest(client, "receipts", receiptsRecordFixture(client.tenantId));
+        await seedBusinessRecordForTest(client, "vouchers", vouchersRecordFixture(client.tenantId));
         const settings = await client.readSettings();
         const receipts = await client.readReceipts();
         const vouchers = await client.readVouchers();
@@ -3611,7 +3635,7 @@
           const settings = twoProfileSettings(first.tenantId);
           const empty = api.snapshotReceipts({ receipts: [] }, first.tenantId);
           await first.writeSettings(settings);
-          await first.writeReceipts(empty);
+          await seedBusinessRecordForTest(first, "receipts", empty);
           const second = api.createSettingsPersistence({ databaseName: context.databaseName, tenantId: first.tenantId });
           try {
             const [left, right] = await Promise.all([
@@ -3988,7 +4012,7 @@
           }
           record.receipts.filter(receipt => ["view-a1", "view-b1"].includes(receipt.id))
             .forEach(receipt => { receipt.number = receipt.receiptNumber = "2030-000001"; });
-          record = await client.writeReceipts(record);
+          record = await seedBusinessRecordForTest(client, "receipts", record);
           settings.activeCompanyId = primaryId;
           settings.companies[1].paymentChoices = [{ id: "paypal", title: "PayPal", active: true }];
           settings.companies[0].company.name = "Aktueller Name ohne erfundenes Kürzel mit sehr langem Unternehmensnamen";
@@ -4132,7 +4156,7 @@
             record.receipts.forEach(receipt => {
               if (receipts.some(entry => entry.id === receipt.id)) receipt.number = receipt.receiptNumber = "2030-000001";
             });
-            record = await client.writeReceipts(record);
+            record = await seedBusinessRecordForTest(client, "receipts", record);
             settings.activeCompanyId = ids[1 - targetIndex];
             settings.companies[0].paymentChoices = [{ id: "cash", title: "Bar", active: true }, { id: "transfer", title: "Überweisung", active: true }];
             settings.companies[1].paymentChoices = [{ id: "paypal", title: "PayPal", active: true }];
@@ -6655,13 +6679,13 @@
         Object.assign(old, { id: "old-free-credit", number: "GS-2030-009999", receiptNumber: "GS-2030-009999", type: "credit", receiptType: "credit",
           total: -10, totalCents: -1000, references: { originalReceiptId: saved.receipt.id, originalReceiptNumber: saved.receipt.number } });
         historical.receipts.push(old);
-        await client.writeReceipts(historical);
+        await seedBusinessRecordForTest(client, "receipts", historical);
         const before = await client.readReceipts();
         await assertRejects(() => client.commitReceiptCorrection(saved.receipt.id, partial("legacy-next", 100), before), "CORRECTION_HISTORY_UNSUPPORTED", "Historische Kulanz automatisch verteilt");
         assertDeepEqual(await client.readReceipts(), before, "Historische Daten verändert");
         const voucherRecord = clone(before);
         voucherRecord.receipts.find(entry => entry.id === saved.receipt.id).receiptKind = "voucher-sale";
-        await client.writeReceipts(voucherRecord);
+        await seedBusinessRecordForTest(client, "receipts", voucherRecord);
         await assertRejects(() => client.commitReceiptCorrection(saved.receipt.id, { id: "legacy-voucher-cancel", type: "cancellation", total: -39 }, voucherRecord), "VOUCHER_CORRECTION_NOT_READY", "Historischer Gutschein generisch storniert");
       } }
     ];
@@ -6809,7 +6833,7 @@
           type: "credit", receiptType: "credit", receiptKind: "", reference: second.sale.receipt.number, referenceId: null,
           references: { originalReceiptId: null, originalReceiptNumber: second.sale.receipt.number } });
         record.receipts.push(oldCorrection);
-        await second.client.writeReceipts(record);
+        await seedBusinessRecordForTest(second.client, "receipts", record);
         await assertRejects(() => second.cancel(), "VOUCHER_NOT_UNUSED", "Legacy-Korrektur ohne Ursprungs-ID übersehen");
       } },
       { name: "COMPLIANCE-005: Gutschein-Verkaufsstorno validiert Gegenreferenzen und schützt bestätigte Daten", run: async () => {
@@ -7078,7 +7102,7 @@
       } },
       { name: "COMPLIANCE-006: Inkonsistenter Altbestand sperrt Restore statt stiller Reparatur", run: async () => {
         const { client, snapshot } = await seed("invalid");
-        await client.deleteReceipts();
+        await seedBusinessRecordForTest(client, "receipts", null);
         await assertRejects(() => client.inspectRestoreSafety(snapshot), "RESTORE_CURRENT_INVALID", "Inkonsistenter Altbestand in Vorschau übergangen");
         await assertRejects(() => client.restoreTenantSnapshot(snapshot), "RESTORE_CURRENT_INVALID", "Inkonsistenter Altbestand überschrieben");
         assertEqual(await client.readReceipts(), null, "Restore schrieb trotz Sperre");
@@ -7171,6 +7195,226 @@
     ];
   }
 
+  function buildBusinessProtectionTests(context) {
+    const seed = async label => {
+      const client = context.makeClient(`business-protection-${label}`);
+      await client.restoreTenantSnapshot(completeTenantSnapshotFixture(client.tenantId));
+      return client;
+    };
+    const stored = client => readCompleteSchemaDatabase(context.databaseName, client.tenantId);
+    return [
+      { name: "COMPLIANCE-006: Generischer Belegwriter schützt alle Ursprungsdaten und Zustände", run: async () => {
+        const client = await seed("receipts");
+        const before = await stored(client);
+        const changes = [
+          receipt => { receipt.companySnapshot.name = "Anderer Aussteller"; },
+          receipt => { receipt.customerSnapshot.name = "Anderer Kunde"; },
+          receipt => { receipt.brandingSnapshot = { label: "Anderes Branding" }; },
+          receipt => { receipt.serviceLocationSnapshot.name = "Anderer Ort"; },
+          receipt => { receipt.items[0].name = "Andere Leistung"; },
+          receipt => { receipt.positions[0].name = "Nur Positionsalias geändert"; },
+          receipt => { receipt.total = 1; receipt.totalCents = 100; },
+          receipt => { receipt.taxSnapshot = { status: "small-business", notice: "Anderer Kontext" }; },
+          receipt => { receipt.number = receipt.receiptNumber = "2030-999998"; },
+          receipt => { receipt.id = "other-id"; },
+          receipt => { receipt.completedAt = "2031-01-01T10:00:00.000Z"; },
+          receipt => { receipt.createdAt = "2031-01-01T10:00:00.000Z"; },
+          receipt => { receipt.paymentStatus = "open"; },
+          receipt => { receipt.internalNote = receipt.note = "Unprotokollierte Notiz"; },
+          receipt => { receipt.activities.push({ label: "Erfundenes Ereignis" }); },
+          receipt => { receipt.references = { originalReceiptId: "forged" }; }
+        ];
+        for (const change of changes) {
+          const requested = clone(before.records.receipts);
+          change(requested.receipts.find(receipt => receipt.id === "receipt-existing"));
+          await assertRejects(() => client.writeReceipts(requested), "RECEIPTS_IMMUTABLE", "Generische Ursprungsänderung");
+          assertDeepEqual(await stored(client), before, "Abgewiesener Writer veränderte Stores oder Nummern");
+        }
+        for (const mode of ["remove", "add", "duplicate", "reorder"]) {
+          const requested = clone(before.records.receipts);
+          if (mode === "remove") requested.receipts.pop();
+          if (mode === "add") requested.receipts.push({ ...clone(requested.receipts.at(-1)), id: "generic-new", number: "2030-999999", receiptNumber: "2030-999999" });
+          if (mode === "duplicate") requested.receipts.push(clone(requested.receipts.at(-1)));
+          if (mode === "reorder") requested.receipts.reverse();
+          await assertRejects(() => client.writeReceipts(requested), "RECEIPTS_IMMUTABLE", mode);
+          assertDeepEqual(await stored(client), before, "Belegbestand wurde generisch ersetzt");
+        }
+      } },
+      { name: "COMPLIANCE-006: Generischer Gutscheinwriter sperrt Bewegungen und Bestandsersatz", run: async () => {
+        const client = await seed("vouchers");
+        const before = await stored(client);
+        for (const mode of ["balance", "balance-alias", "status", "history", "qr", "remove", "add"]) {
+          const requested = clone(before.records.vouchers);
+          const voucher = requested.vouchers[0];
+          if (mode === "balance") { voucher.currentValue = 50; voucher.currentValueCents = 5000; }
+          if (mode === "balance-alias") voucher.currentValue = 1;
+          if (mode === "status") voucher.status = "cancelled";
+          if (mode === "history") voucher.history.push({ type: "partial_redemption", occurredAt: "2030-01-06T10:00:00.000Z", amountCents: 5000, balanceAfterCents: 5000 });
+          if (mode === "qr") voucher.qrLink = "https://example.invalid/forged";
+          if (mode === "remove") requested.vouchers = [];
+          if (mode === "add") requested.vouchers.push({ ...clone(voucher), id: "generic-voucher", reference: "vch_generic", code: "FRKA-GENR-0001", normalizedCode: "FRKAGENR0001" });
+          await assertRejects(() => client.writeVouchers(requested), "VOUCHERS_IMMUTABLE", mode);
+          assertDeepEqual(await stored(client), before, "Abgewiesener Gutscheinwriter veränderte Bestand");
+        }
+      } },
+      { name: "COMPLIANCE-006: Auch erster generischer Geschäftsdatenimport ist gesperrt", run: async () => {
+        const client = context.makeClient("business-protection-bootstrap");
+        await client.writeSettings(recordFixture(client.tenantId, "completed"));
+        const before = await stored(client);
+        await assertRejects(() => client.writeReceipts(receiptsRecordFixture(client.tenantId)), "RECEIPTS_IMMUTABLE", "Erster generischer Beleg");
+        await assertRejects(() => client.writeVouchers(vouchersRecordFixture(client.tenantId)), "VOUCHERS_IMMUTABLE", "Erster generischer Gutschein");
+        assertDeepEqual(await stored(client), before, "Gesperrter Erstimport schrieb Daten");
+        await client.writeReceipts(api.snapshotReceipts({ receipts: [] }, client.tenantId));
+        await client.writeVouchers(api.snapshotVouchers({ vouchers: [] }, client.tenantId));
+        assertEqual((await client.readReceipts()).receipts.length, 0, "Leere Initialisierung gesperrt");
+        assertEqual((await client.readVouchers()).vouchers.length, 0, "Leere Gutscheininitialisierung gesperrt");
+      } },
+      { name: "COMPLIANCE-006: Unveränderte generische Writes bleiben echte No-ops nach Reload", run: async () => {
+        const client = await seed("noop");
+        const before = await stored(client);
+        assertDeepEqual(await client.writeReceipts(await client.readReceipts()), before.records.receipts, "Beleg-No-op veränderte Daten");
+        assertDeepEqual(await client.writeVouchers(await client.readVouchers()), before.records.vouchers, "Gutschein-No-op veränderte Daten");
+        client.closeDatabase();
+        assertDeepEqual(await stored(client), before, "No-op änderte Zeitstempel oder historische Daten");
+      } },
+      { name: "COMPLIANCE-006: Writer prüfen eingefrorene Eingaben und bleiben nach Ablehnung nutzbar", run: async () => {
+        const client = await seed("input-capture");
+        const before = await stored(client);
+        const receipts = clone(before.records.receipts);
+        const vouchers = clone(before.records.vouchers);
+        receipts.receipts = [];
+        vouchers.vouchers = [];
+        const receiptWrite = client.writeReceipts(receipts);
+        const voucherWrite = client.writeVouchers(vouchers);
+        receipts.receipts = clone(before.records.receipts.receipts);
+        vouchers.vouchers = clone(before.records.vouchers.vouchers);
+        await assertRejects(() => receiptWrite, "RECEIPTS_IMMUTABLE", "Beleg-Eingabe nachträglich ausgetauscht");
+        await assertRejects(() => voucherWrite, "VOUCHERS_IMMUTABLE", "Gutschein-Eingabe nachträglich ausgetauscht");
+        assertDeepEqual(await stored(client), before, "Veränderte Eingabereferenz umging Sperre");
+        const result = await client.commitReceipt(receiptDraftFixture("after-rejected-generic"), await client.readSettings(), await client.readReceipts());
+        assert(result.created, "Ablehnung sperrte die Queue oder den normalen Abschluss");
+        assertEqual(result.receipt.number, "2030-000077", "Ablehnung verbrauchte eine Nummer");
+      } },
+      { name: "COMPLIANCE-006: Leeres Aktivprofil hebt Reset-Schutz anderer Unternehmensdaten nicht auf", run: async () => {
+        const client = await seed("inactive-company");
+        const settings = api.createCompanyProfileSettings(await client.readSettings(), {
+          profileCode: "OTHER", company: { owner: "Andere Person", street: "Weg", houseNumber: "2", zip: "12345", city: "Ort" }
+        }, client.tenantId);
+        await client.writeSettings(settings);
+        assert(!(await client.readReceipts()).receipts.some(receipt => receipt.companyId === settings.activeCompanyId), "Aktivprofil ist nicht leer");
+        const before = await stored(client);
+        for (const method of ["deleteSettings", "deleteReceipts", "deleteVouchers"]) {
+          await assertRejects(() => client[method](), "BUSINESS_DATA_RESET_BLOCKED", method);
+        }
+        assertDeepEqual(await stored(client), before, "Profilwechsel umging Reset-Schutz");
+      } },
+      { name: "COMPLIANCE-006: Unlesbarer oder neuerer Bestand erlaubt keinen destruktiven Reset", run: async () => {
+        const client = context.makeClient("business-protection-invalid-reset");
+        await client.writeSettings(recordFixture(client.tenantId, "completed"));
+        const database = await client.openDatabase();
+        for (const key of ["receipts", "vouchers"]) {
+          const storeName = key === "receipts" ? api.constants.receiptsStoreName : api.constants.vouchersStoreName;
+          for (const invalid of [{ formatVersion: 999, [key]: [] }, { formatVersion: 1, [key]: null }]) {
+            await new Promise((resolve, reject) => {
+              const transaction = database.transaction(storeName, "readwrite");
+              transaction.objectStore(storeName).put({ tenantId: client.tenantId, ...invalid });
+              transaction.oncomplete = resolve;
+              transaction.onabort = () => reject(transaction.error);
+              transaction.onerror = () => {};
+            });
+            const before = await stored(client);
+            for (const method of ["deleteSettings", "deleteReceipts", "deleteVouchers"]) {
+              await assertRejects(() => client[method](), "BUSINESS_DATA_RESET_BLOCKED", method);
+            }
+            assertDeepEqual(await stored(client), before, "Unlesbarer Bestand wurde gelöscht");
+          }
+          await seedBusinessRecordForTest(client, key, null);
+        }
+      } },
+      ...["receipts", "vouchers"].map(key => ({ name: `COMPLIANCE-006: Alle destruktiven Resets bei ${key}-Bestand gesperrt`, run: async () => {
+        const client = context.makeClient(`business-protection-reset-${key}`);
+        await client.writeSettings(recordFixture(client.tenantId, "completed"));
+        await seedBusinessRecordForTest(client, key, key === "receipts" ? receiptsRecordFixture(client.tenantId) : vouchersRecordFixture(client.tenantId));
+        const before = await stored(client);
+        for (const method of ["deleteSettings", "deleteReceipts", "deleteVouchers"]) {
+          await assertRejects(() => client[method](), "BUSINESS_DATA_RESET_BLOCKED", method);
+          assertDeepEqual(await stored(client), before, "Reset verlor Daten, Profile, Assets oder Nummern");
+        }
+      } })),
+      { name: "COMPLIANCE-006: Leere Resets bleiben möglich und lassen andere Mandanten unverändert", run: async () => {
+        const protectedClient = await seed("other-tenant");
+        const before = await stored(protectedClient);
+        const client = context.makeClient("business-protection-empty-reset");
+        await client.writeSettings(recordFixture(client.tenantId, "completed"));
+        await client.writeCatalog(catalogRecordFixture(client.tenantId));
+        await client.writeCustomers(customersRecordFixture(client.tenantId));
+        await client.writeReceipts(api.snapshotReceipts({ receipts: [] }, client.tenantId));
+        await client.writeVouchers(api.snapshotVouchers({ vouchers: [] }, client.tenantId));
+        await client.deleteSettings();
+        await client.deleteReceipts();
+        await client.deleteVouchers();
+        assertEqual(await client.readSettings(), null, "Leerer Settingsreset gesperrt");
+        assertEqual(await client.readReceipts(), null, "Leerer Belegreset gesperrt");
+        assertEqual(await client.readVouchers(), null, "Leerer Gutscheinreset gesperrt");
+        assertEqual((await client.readCatalog()).items.length, 2, "Katalog mitgelöscht");
+        assertEqual((await client.readCustomers()).customers.length, 2, "Kunden mitgelöscht");
+        assertDeepEqual(await stored(protectedClient), before, "Anderer Mandant verändert");
+      } },
+      { name: "COMPLIANCE-006: Zweite Verbindung kann nach Abschluss weder leeren noch zurücksetzen", run: async () => {
+        const first = context.makeClient("business-protection-stale");
+        const settings = recordFixture(first.tenantId, "completed");
+        await first.writeSettings(settings);
+        const emptyReceipts = await first.writeReceipts(api.snapshotReceipts({ receipts: [] }, first.tenantId));
+        const second = api.createSettingsPersistence({ databaseName: context.databaseName, tenantId: first.tenantId });
+        try {
+          await second.openDatabase();
+          await first.commitReceipt(receiptDraftFixture("protected-new"), settings, emptyReceipts);
+          const before = await stored(first);
+          await assertRejects(() => second.writeReceipts(emptyReceipts), "RECEIPTS_IMMUTABLE", "Veralteter Leerstand");
+          for (const method of ["deleteSettings", "deleteReceipts", "deleteVouchers"]) {
+            await assertRejects(() => second[method](), "BUSINESS_DATA_RESET_BLOCKED", method);
+          }
+          assertDeepEqual(await stored(first), before, "Zweite Verbindung löschte Abschluss");
+        } finally { second.closeDatabase(); }
+      } },
+      ...[320, 390].map(width => ({ name: `COMPLIANCE-006: Reset-Sperre im bestehenden UI bei ${width}px sichtbar`, run: async () => {
+        const client = await seed(`ui-${width}`);
+        const index = await fetch("../index.html", { cache: "no-store" }).then(response => response.text());
+        const frame = document.createElement("iframe");
+        frame.style.cssText = `position:fixed;left:-2000px;top:0;width:${width}px;height:807px;border:0`;
+        setIsolatedAppFrame(frame, isolatedAppMarkup(index, client, "settings", context.databaseName, { beforeApp: `
+          const reportConsoleError = console.error.bind(console);
+          console.error = (...args) => { window.FRECKA_PRESCRIPTION_UI_ERRORS.push('console-error'); reportConsoleError(...args); };
+        ` }));
+        document.body.append(frame);
+        const wait = async predicate => {
+          for (let attempt = 0; attempt < 160; attempt += 1) {
+            if (predicate()) return;
+            await new Promise(resolve => setTimeout(resolve, 25));
+          }
+          throw new Error("Reset-Sperre nicht rechtzeitig sichtbar");
+        };
+        try {
+          await wait(() => frame.contentDocument?.querySelector(".settings-list"));
+          const before = await stored(client);
+          for (const action of ["settings-reset", "receipts-reset", "vouchers-reset"]) {
+            // A forged developer button must not bypass the central guard.
+            const button = frame.contentDocument.createElement("button");
+            button.dataset.action = action;
+            frame.contentDocument.body.append(button);
+            button.click(); button.remove();
+            frame.contentDocument.getElementById("confirmDiscard").click();
+            await wait(() => frame.contentDocument.querySelector('[role="alert"]')?.textContent.includes("abgeschlossene Geschäftsdaten"));
+            assert(frame.contentDocument.documentElement.scrollWidth <= width, "Resetmeldung läuft horizontal über");
+            assertDeepEqual(await stored(client), before, "UI-Reset veränderte Bestand");
+            frame.contentDocument.querySelector('[role="alert"]').remove();
+          }
+          assertDeepEqual(frame.contentWindow.FRECKA_PRESCRIPTION_UI_ERRORS, [], "Reset-Sperre erzeugte Konsolen- oder Laufzeitfehler");
+        } finally { frame.contentWindow?.FRECKA_PERSISTENCE?.closeDatabase(); frame.remove(); }
+      } }))
+    ];
+  }
+
   function buildTests(context) {
     const cryptoPassphrase = "Sehr sicherer Backup Testsatz 2030";
     const wrongCryptoPassphrase = "Ganz andere sichere Passphrase";
@@ -7185,6 +7429,7 @@
       return encryptedFixturePromise;
     };
     return [
+      ...buildBusinessProtectionTests(context),
       ...buildNormalCorrectionTests(context),
       ...buildVoucherSaleCancellationTests(context),
       ...buildRestoreSafetyTests(context),
@@ -7928,7 +8173,7 @@
           const settings = recordFixture(client.tenantId, "completed");
           const seed = receiptsRecordFixture(client.tenantId);
           await client.writeSettings(settings);
-          await client.writeReceipts(seed);
+          await seedBusinessRecordForTest(client, "receipts", seed);
           const beforeSettings = await client.readSettings();
           const beforeReceipts = await client.readReceipts();
           const invoiceSnapshot = { formatVersion: 1, audience: "consumer", kind: "invoice", serviceFrom: "2030-01-01", serviceTo: "2030-01-05", issuedOn: "2030-01-05" };
@@ -7951,7 +8196,7 @@
           const settings = recordFixture(client.tenantId, "completed");
           const seed = receiptsRecordFixture(client.tenantId);
           await client.writeSettings(settings);
-          await client.writeReceipts(seed);
+          await seedBusinessRecordForTest(client, "receipts", seed);
           const before = { settings: await client.readSettings(), receipts: await client.readReceipts() };
           for (const [overrides, code] of [
             [{ invoiceSnapshot: null, total: 310, customerSnapshot: null, customer: null }, "INVOICE_DETAILS_REQUIRED"],
@@ -7972,7 +8217,7 @@
           assertDeepEqual(await client.readSettings(), beforeSmall, "Kleinunternehmerfehler verbrauchte Nummer");
           assertDeepEqual(await client.readReceipts(), before.receipts, "Kleinunternehmerfehler speicherte Beleg");
           const vouchers = vouchersRecordFixture(client.tenantId);
-          await client.writeVouchers(vouchers);
+          await seedBusinessRecordForTest(client, "vouchers", vouchers);
           const beforeVouchers = await client.readVouchers();
           await assertRejects(() => client.commitVoucherRedemption(
             receiptDraftFixture("invalid-redemption", { invoiceSnapshot: null }),
@@ -8096,7 +8341,7 @@
           await persistence.writeSettings(recordFixture(persistence.tenantId, "completed"));
           const record = receiptsRecordFixture(persistence.tenantId);
           record.receipts = [{ ...source, companyId: api.primaryCompanyIdForTenant(persistence.tenantId) }];
-          await persistence.writeReceipts(record);
+          await seedBusinessRecordForTest(persistence, "receipts", record);
           persistence.closeDatabase();
           const stored = (await persistence.readReceipts()).receipts[0];
           assertEqual(stored.taxSnapshot.status, "small-business", "Steuerstatus nach Neuöffnen verloren");
@@ -9790,8 +10035,8 @@
           complete.stores.settings = settings;
           await persistence.writeCatalog(complete.stores.catalog);
           await persistence.writeCustomers(complete.stores.customers);
-          await persistence.writeReceipts(complete.stores.receipts);
-          await persistence.writeVouchers(complete.stores.vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", complete.stores.receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", complete.stores.vouchers);
           const tenantSnapshot = await persistence.exportTenantSnapshot();
           assert(!hasOwn(tenantSnapshot.stores, "licenseRuntime"), "Tenant-Snapshot enthält den Runtime-Store");
           const serializedSnapshot = JSON.stringify(tenantSnapshot);
@@ -10613,7 +10858,7 @@
           requested.receipts[0].voucher = { code: "FORBIDDEN", history: [{ amount: 39 }] };
           requested.receipts[0].emailStatus = "FORBIDDEN";
           await persistence.writeSettings(recordFixture(persistence.tenantId, "completed"));
-          await persistence.writeReceipts(requested);
+          await seedBusinessRecordForTest(persistence, "receipts", requested);
           const stored = await persistence.readReceipts();
           const receipt = stored.receipts[0];
           assertEqual(receipt.receiptNumber, "2030-000076", "Belegnummer fehlt");
@@ -10638,7 +10883,7 @@
           const settings = recordFixture(persistence.tenantId, "completed");
           const seed = receiptsRecordFixture(persistence.tenantId);
           await persistence.writeSettings(settings);
-          await persistence.writeReceipts(seed);
+          await seedBusinessRecordForTest(persistence, "receipts", seed);
           const first = await persistence.commitReceipt(receiptDraftFixture("receipt-new-a"), settings, seed);
           assertEqual(first.receipt.number, "2030-000077", "Falsche nächste Belegnummer vergeben");
           assertEqual(first.settingsRecord.receiptSettings.nextNumber, 78, "Nummernstand wurde nicht fortgeschrieben");
@@ -10756,7 +11001,7 @@
           const settings = recordFixture(persistence.tenantId, "completed");
           const seed = receiptsRecordFixture(persistence.tenantId);
           await persistence.writeSettings(settings);
-          await persistence.writeReceipts(seed);
+          await seedBusinessRecordForTest(persistence, "receipts", seed);
           const closedDatabase = await persistence.openDatabase();
           closedDatabase.close();
           await assertRejects(
@@ -10771,18 +11016,19 @@
         }
       },
       {
-        name: "Receipt-Reset ist mandanten- und storeisoliert",
+        name: "Receipt-Reset mit Geschäftsdaten ist gesperrt und mandantenisoliert",
         run: async () => {
           const first = context.makeClient("receipts-reset-a");
           const second = context.makeClient("receipts-reset-b");
           await first.writeSettings(recordFixture(first.tenantId, "completed"));
           await first.writeCatalog(catalogRecordFixture(first.tenantId));
           await first.writeCustomers(customersRecordFixture(first.tenantId));
-          await first.writeReceipts(receiptsRecordFixture(first.tenantId));
+          await seedBusinessRecordForTest(first, "receipts", receiptsRecordFixture(first.tenantId));
           await second.writeSettings(recordFixture(second.tenantId, "completed"));
-          await second.writeReceipts(receiptsRecordFixture(second.tenantId));
-          await first.deleteReceipts();
-          assertEqual(await first.readReceipts(), null, "Receipt-Store des ersten Tenants wurde nicht gelöscht");
+          await seedBusinessRecordForTest(second, "receipts", receiptsRecordFixture(second.tenantId));
+          const before = await first.readReceipts();
+          await assertRejects(() => first.deleteReceipts(), "BUSINESS_DATA_RESET_BLOCKED", "Abgeschlossene Belege zurücksetzen");
+          assertDeepEqual(await first.readReceipts(), before, "Gesperrter Reset veränderte Belege");
           assertEqual((await first.readSettings()).receiptSettings.nextNumber, 77, "Nummernstand wurde beim Receipt-Reset verändert");
           assertEqual((await first.readCatalog()).items.length, 2, "Katalog wurde beim Receipt-Reset verändert");
           assertEqual((await first.readCustomers()).customers.length, 2, "Kunden wurden beim Receipt-Reset verändert");
@@ -10800,7 +11046,7 @@
           requested.vouchers[0].cameraData = { frame: "FORBIDDEN" };
           requested.vouchers[0].printStatus = "FORBIDDEN";
           await persistence.writeSettings(recordFixture(persistence.tenantId, "completed"));
-          await persistence.writeVouchers(requested);
+          await seedBusinessRecordForTest(persistence, "vouchers", requested);
           const stored = await persistence.readVouchers();
           const voucher = stored.vouchers[0];
           assertEqual(voucher.issuedValueCents, 10000, "Ursprungswert wurde nicht als Centwert gespeichert");
@@ -10841,8 +11087,8 @@
           await persistence.writeSettings(snapshot.stores.settings);
           await persistence.writeCatalog(snapshot.stores.catalog);
           await persistence.writeCustomers(snapshot.stores.customers);
-          await persistence.writeReceipts(snapshot.stores.receipts);
-          await persistence.writeVouchers(snapshot.stores.vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", snapshot.stores.receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", snapshot.stores.vouchers);
           assertThrows(
             () => api.validateVoucherReceiptInvariant(snapshot.stores.receipts, snapshot.stores.vouchers),
             "VOUCHER_RECEIPT_INVARIANT_INVALID",
@@ -10897,8 +11143,8 @@
           const snapshot = historicallyInconsistentSnapshotFixture(persistence.tenantId);
           const historicalVoucherBefore = clone(snapshot.stores.vouchers.vouchers[0]);
           await persistence.writeSettings(snapshot.stores.settings);
-          await persistence.writeReceipts(snapshot.stores.receipts);
-          await persistence.writeVouchers(snapshot.stores.vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", snapshot.stores.receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", snapshot.stores.vouchers);
 
           const voucher = voucherDraftFixture("voucher-after-historical-invariant", {
             reference: "vch_after_historical_invariant",
@@ -10937,8 +11183,8 @@
           const persistence = context.makeClient("historical-invariant-broken-new-sale");
           const snapshot = historicallyInconsistentSnapshotFixture(persistence.tenantId);
           await persistence.writeSettings(snapshot.stores.settings);
-          await persistence.writeReceipts(snapshot.stores.receipts);
-          await persistence.writeVouchers(snapshot.stores.vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", snapshot.stores.receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", snapshot.stores.vouchers);
           const voucher = voucherDraftFixture("voucher-broken-counter-reference", {
             reference: "vch_broken_counter_reference",
             code: "FRKA-BROK-0001"
@@ -10964,8 +11210,8 @@
           const receipts = receiptsRecordFixture(persistence.tenantId);
           const vouchers = vouchersRecordFixture(persistence.tenantId);
           await persistence.writeSettings(settings);
-          await persistence.writeReceipts(receipts);
-          await persistence.writeVouchers(vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", vouchers);
           const voucher = voucherDraftFixture("voucher-receipt-id-collision", {
             reference: "vch_receipt_id_collision",
             code: "FRKA-COLL-0001"
@@ -10992,8 +11238,8 @@
           await persistence.writeSettings(settings);
           await persistence.writeCatalog(catalog);
           await persistence.writeCustomers(customers);
-          await persistence.writeReceipts(receipts);
-          await persistence.writeVouchers(vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", vouchers);
           const voucher = voucherDraftFixture("voucher-sale-new", { reference: "vch_sale_new", code: "FRKA-SALE-0001" });
           const receipt = voucherSaleReceiptFixture(voucher);
           const committed = await persistence.commitVoucherSale(receipt, voucher, await configuredVoucherSaleFixture(persistence, settings), receipts, vouchers);
@@ -11037,8 +11283,8 @@
           const receipts = receiptsRecordFixture(persistence.tenantId);
           const vouchers = vouchersRecordFixture(persistence.tenantId);
           await persistence.writeSettings(settings);
-          await persistence.writeReceipts(receipts);
-          await persistence.writeVouchers(vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", vouchers);
           const duplicate = voucherDraftFixture("voucher-duplicate", { reference: "vch_duplicate", code: "frka exst 0001" });
           await assertRejects(
             () => persistence.commitVoucherSale(voucherSaleReceiptFixture(duplicate), duplicate, settings, receipts, vouchers),
@@ -11454,8 +11700,8 @@
           await persistence.writeSettings(snapshot.stores.settings);
           await persistence.writeCatalog(snapshot.stores.catalog);
           await persistence.writeCustomers(snapshot.stores.customers);
-          await persistence.writeReceipts(snapshot.stores.receipts);
-          await persistence.writeVouchers(snapshot.stores.vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", snapshot.stores.receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", snapshot.stores.vouchers);
           const before = {
             settings: await persistence.readSettings(),
             catalog: await persistence.readCatalog(),
@@ -11516,8 +11762,8 @@
           const receipts = receiptsRecordFixture(persistence.tenantId);
           const vouchers = vouchersRecordFixture(persistence.tenantId);
           await persistence.writeSettings(settings);
-          await persistence.writeReceipts(receipts);
-          await persistence.writeVouchers(vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", vouchers);
           const receipt = receiptDraftFixture("receipt-voucher-partial", {
             voucherReference: "vch_existing", total: 30, originalTotal: 30, paymentMethod: "Gutschein",
             items: [{ title: "Testleistung", quantity: 1, unitPrice: 30, total: 30, taxRate: 19, netTotal: 25.21, taxAmount: 4.79 }],
@@ -11572,7 +11818,7 @@
           );
           const record = vouchersRecordFixture(persistence.tenantId);
           await persistence.writeSettings(recordFixture(persistence.tenantId, "completed"));
-          await persistence.writeVouchers(record);
+          await seedBusinessRecordForTest(persistence, "vouchers", record);
           const changed = clone(record);
           changed.vouchers[0].history[0].amount = 99;
           changed.vouchers[0].history[0].amountCents = 9900;
@@ -11583,19 +11829,20 @@
         }
       },
       {
-        name: "Voucher-Reset löscht nur den Voucher-Store des gewählten Mandanten",
+        name: "Voucher-Reset mit Geschäftsdaten ist gesperrt und mandantenisoliert",
         run: async () => {
           const first = context.makeClient("vouchers-reset-a");
           const second = context.makeClient("vouchers-reset-b");
           await first.writeSettings(recordFixture(first.tenantId, "completed"));
           await first.writeCatalog(catalogRecordFixture(first.tenantId));
           await first.writeCustomers(customersRecordFixture(first.tenantId));
-          await first.writeReceipts(receiptsRecordFixture(first.tenantId));
-          await first.writeVouchers(vouchersRecordFixture(first.tenantId));
+          await seedBusinessRecordForTest(first, "receipts", receiptsRecordFixture(first.tenantId));
+          await seedBusinessRecordForTest(first, "vouchers", vouchersRecordFixture(first.tenantId));
           await second.writeSettings(recordFixture(second.tenantId, "completed"));
-          await second.writeVouchers(vouchersRecordFixture(second.tenantId));
-          await first.deleteVouchers();
-          assertEqual(await first.readVouchers(), null, "Voucher-Store des ersten Tenants wurde nicht gelöscht");
+          await seedBusinessRecordForTest(second, "vouchers", vouchersRecordFixture(second.tenantId));
+          const before = await first.readVouchers();
+          await assertRejects(() => first.deleteVouchers(), "BUSINESS_DATA_RESET_BLOCKED", "Verkaufte Gutscheine zurücksetzen");
+          assertDeepEqual(await first.readVouchers(), before, "Gesperrter Reset veränderte Gutscheine");
           assertEqual((await first.readSettings()).receiptSettings.nextNumber, 77, "Nummernstand wurde beim Voucher-Reset verändert");
           assertEqual((await first.readCatalog()).items.length, 2, "Katalog wurde beim Voucher-Reset verändert");
           assertEqual((await first.readCustomers()).customers.length, 2, "Kunden wurden beim Voucher-Reset verändert");
@@ -11611,8 +11858,8 @@
           const receipts = receiptsRecordFixture(persistence.tenantId);
           const vouchers = vouchersRecordFixture(persistence.tenantId);
           await persistence.writeSettings(settings);
-          await persistence.writeReceipts(receipts);
-          await persistence.writeVouchers(vouchers);
+          await seedBusinessRecordForTest(persistence, "receipts", receipts);
+          await seedBusinessRecordForTest(persistence, "vouchers", vouchers);
           const voucher = voucherDraftFixture("voucher-failed", { reference: "vch_failed", code: "FRKA-FAIL-0001" });
           const receipt = voucherSaleReceiptFixture(voucher);
           const closedDatabase = await persistence.openDatabase();

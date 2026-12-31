@@ -4,6 +4,16 @@
 **Geltungsbereich:** Kanonische verwaltbare Unternehmensprofile mit aktivem Arbeitskontext, lokaler Produktivsperre für Zusatzprofile und eng begrenzter buildgebundener Beta-Testfreigabe, profilbezogene Belegnummernkreise, vollständige FRECKA-Einstellungen, lokaler Benutzer und portable Lizenzreferenz, gerätelokale Lizenzruntime, Katalog, gemeinsame Kundenstammdaten, abgeschlossene Belege, offene Zahlungen, Stornos, Gutschriften, Gutscheine, Rezepte und Behandlungsdokumentation
 **Nicht enthalten:** Entwürfe, QR-Grafiken, E-Mail-, Kamera- und Druckstatus, PDF-Dateien sowie eine dauerhafte Ablage von Backup-Dateien
 
+## COMPLIANCE-006 – generische Schreibpfade und produktive Reset-Sperren
+
+`writeReceipts` und `writeVouchers` sind keine alternativen Geschäftsabschlüsse. Sie dürfen ausschließlich leere Bestände initialisieren oder unveränderte gespeicherte Einträge als No-op bestätigen. Neue Einträge, Entfernung, Umordnung und jede Änderung bestehender Einträge einschließlich Zahlungsstatus, Notizen, Restwert und zusätzlicher Historie werden abgewiesen. Bestehende Spezialfehler für Korrektur-, Steuer- und Gutscheinsnapshots bleiben erhalten. Ein No-op schreibt und normalisiert den gespeicherten Bestand nicht nachträglich und ändert keinen Zeitstempel. Einträge werden vor einer möglichen Normalisierung verglichen, damit Normalisierung keine Änderung verdeckt.
+
+Die normalen dedizierten Abschluss-, Zahlungs-, Notiz-, Korrektur- und Gutscheintransaktionen sowie der kontrollierte Vollrestore, bestehende Migrationen und die enge PERSISTENCE-010-Demoreparatur bleiben die vorgesehenen Pfade. Es gibt keine Laufzeit-Ausnahme für Testdatenbanknamen und keinen neuen Admin-Override. Historische und bewusst inkonsistente Testfixtures werden ausschließlich im Testcode in eine abgesicherte, isolierte Testdatenbank geschrieben.
+
+`deleteSettings`, `deleteReceipts` und `deleteVouchers` prüfen Beleg- und Gutscheinbestand innerhalb derselben Readwrite-Transaktion wie die Löschung. Sobald mindestens einer dieser Bestände Einträge enthält oder seine Bestandsliste nicht sicher lesbar ist, wird der Reset mit `BUSINESS_DATA_RESET_BLOCKED` ohne Änderung abgebrochen. Das schützt auch Unternehmensprofile, Nummernkontexte und das Logoasset-Register vor dem Settingsreset. Vorhandene Rezept-/Behandlungs-Resetsperren gelten weiterhin. Die Sperre gilt direkt in der API, auch bei einer zweiten Verbindung, veraltetem UI-Zustand und ohne Entwickler-URL. Die bestehende Oberfläche zeigt den Ablehnungsgrund; die erwartete Ablehnung wird nicht als technischer Konsolenfehler protokolliert.
+
+Dieser Teilblock verändert keine Notiz-Fachlogik: Der vollständige inhaltliche Änderungsnachweis interner Notizen bleibt offen. Ebenso bleiben Langzeitaufbewahrung und Verfahrensdokumentation separate Aufgaben. Schutz innerhalb der App ist kein Schutz vor direkten Eingriffen des Geräteinhabers in Browserdaten und kein revisionssicheres Archiv. Kein neues Schema, Datenformat oder Release.
+
 ## COMPLIANCE-006 – kontrollierter Vollrestore
 
 `inspectRestoreSafety` prüft den Kandidaten read-only gegen den aktuellen persistierten Fachbestand. Der eigentliche Vollrestore liest vor sämtlichen Puts alle sieben Fachstore-Datensätze unter seiner bestehenden Readwrite-Sperre und wiederholt den Verlustschutz. Fehlende oder abweichende abgeschlossene Vorgänge, zurückgesetzte Gutscheinbewegungen, rückläufige Profil-/Typ-/Jahreszähler und inkonsistente aktuelle Fachbestände sperren den Vorgang ohne Schreibzugriff. Gültige fortgeführte Historien und zusätzliche neue Vorgänge bleiben zulässig; ein Merge oder eine automatische Datenreparatur findet nicht statt.
@@ -338,19 +348,19 @@ BACKUP-005 ergänzt die zuvor fehlende dauerhafte BRANDING-002-Startmigration: E
 
 ## Reset
 
-„Gespeicherte Einstellungen zurücksetzen“ löscht ausschließlich den Settings-Datensatz der aktuellen `tenantId`. Kunden, Belege, Gutscheine, Kataloge und deren Snapshots werden weder aus IndexedDB noch aus dem aktuellen Arbeitsspeicher gelöscht. Anschließend werden die unveränderten sicheren Start-Einstellungen in die zentrale Laufzeitquelle übernommen.
+„Gespeicherte Einstellungen zurücksetzen“ ist bei vorhandenen Belegen oder Gutscheinen gesperrt. Nur ohne solche Geschäftsdaten und ohne vorhandene Rezept-/Behandlungsabhängigkeiten wird ausschließlich der Settings-Datensatz der aktuellen `tenantId` gelöscht. Kunden und Katalog bleiben erhalten. Anschließend werden die unveränderten sicheren Start-Einstellungen in die zentrale Laufzeitquelle übernommen.
 
 „Gespeicherten Katalog zurücksetzen“ löscht ausschließlich den Katalogdatensatz der aktuellen `tenantId`. Settings, Kunden, Belege und Gutscheine bleiben unverändert. Anschließend ist die zentrale Katalogquelle leer; Vorlagen werden nicht automatisch importiert. Alle Resetaktionen sind getrennt bestätigt und führen keine versteckte Löschung aus.
 
 „Gespeicherte Kunden zurücksetzen“ löscht ausschließlich den Kundendatensatz der aktuellen `tenantId`. Settings, Katalog, Belege und Gutscheine bleiben unverändert. Anschließend ist die zentrale Kundenquelle leer. Die Aktion besitzt eine eigene Bestätigung und löscht keine Datensätze anderer Mandanten.
 
-„Gespeicherte Belege zurücksetzen“ löscht ausschließlich den Receipt-Datensatz der aktuellen `tenantId`. Settings, Katalog, Kunden und Gutscheine bleiben unverändert. Der Settings-Nummernstand wird absichtlich nicht abgesenkt, damit kein zuvor verwendeter Nummernstand erneut vergeben wird. Anschließend ist die zentrale Belegquelle leer.
+„Gespeicherte Belege zurücksetzen“ ist bei vorhandenem Beleg- oder Gutscheinbestand sowie bei Behandlungsabhängigkeiten gesperrt. Andernfalls wird nur der leere Receipt-Datensatz der aktuellen `tenantId` entfernt. Andere Stores und der Nummernstand bleiben unverändert.
 
-„Gespeicherte Gutscheine zurücksetzen“ löscht ausschließlich den Voucher-Datensatz der aktuellen `tenantId`. Einstellungen, Nummernstand, Katalog, Kunden und Belege bleiben unverändert. Anschließend ist die zentrale Gutscheinquelle leer.
+„Gespeicherte Gutscheine zurücksetzen“ ist ebenfalls bei vorhandenem Beleg- oder Gutscheinbestand gesperrt. Andernfalls wird nur der leere Voucher-Datensatz der aktuellen `tenantId` entfernt. Andere Stores und der Nummernstand bleiben unverändert.
 
 Alle fünf feingranularen Resetaktionen sind Entwicklungswerkzeuge. Sie liegen zweistufig eingeklappt im deutlich gekennzeichneten „Entwicklerbereich · nicht für den Betrieb“ und sind nicht Bestandteil einer produktiven Datenverwaltung. Eine allgemeine Funktion „Alle Daten löschen“ ist nicht umgesetzt.
 
-Ein isolierter Receipt- oder Voucher-Reset kann absichtlich historische Gegenobjekte entfernen und damit die strenge Gutschein-Verkaufsbeleg-Invariante verletzen. Er ist deshalb kein Reparaturweg für Betriebsdaten. Ein vor EXPORT-003 erzeugter Beta-Datenbestand ist vor einem erneuten Test separat zu prüfen. Enthält er die vier alten Demo-Gutscheine ohne zugehörige Receipt-Objekte, wird eine kontrollierte, zuvor gesicherte gezielte Reparatur empfohlen; ein Reset ist nur für ausdrücklich entbehrliche Testdaten vertretbar. EXPORT-003 führt bewusst keine automatische produktive Migration auf Basis vermuteter Demo-Herkunft aus.
+Receipt-/Voucher-Reset sind kein Reparaturweg für vorhandene Betriebs- oder Demodaten; auch eine vermutete Demo-Herkunft hebt die Sperre nicht auf. Die gezielte PERSISTENCE-010-Reparatur bleibt auf ihre vier freigegebenen historischen Identitäten begrenzt. Tests, die absichtlich fehlende Gegenobjekte benötigen, erzeugen diesen Zustand ausschließlich als Fixture in einer isolierten Testdatenbank.
 
 ## ADR-Status
 
@@ -360,7 +370,7 @@ ADR-0002 dokumentiert IndexedDB als verbindliche lokale Persistenztechnologie. B
 
 Der Test erfolgt über ein HTTPS-Testdeployment oder einen lokalen HTTP-Server, nicht über `file://`.
 
-1. Persistierte Einstellungen zurücksetzen und Standardwerte prüfen.
+1. Ausschließlich in einer leeren Testinstallation ohne Geschäftsdaten Einstellungen zurücksetzen und Standardwerte prüfen.
 2. Unternehmensnamen ändern und speichern.
 3. Zwei Leistungsorte mit Mehrfachzuordnung anlegen und je Geschäftsbereich einen gültigen Standard-Leistungsort wählen.
 4. Eine Kategorie, eine Leistung und ein Produkt anlegen; Favorit, Aktivstatus, Reihenfolge, Preis und Steuersatz ändern.
@@ -375,7 +385,7 @@ Der Test erfolgt über ein HTTPS-Testdeployment oder einen lokalen HTTP-Server, 
 13. Einen vollständigen Storno sowie eine Teil- und Restgutschrift an geeigneten Belegen erstellen; Ursprung, Folgedokumente und Navigation in beide Richtungen nach Reload prüfen.
 14. Eine Teil-Einlösung, eine Voll-Einlösung und eine Einlösung mit Bar- beziehungsweise Kartenrestzahlung durchführen. Nach jedem Reload Restwert, Status, Historie, Belegreferenz und Zahlungsstatus prüfen.
 15. Bei bereits geladener App das Netz deaktivieren und erneut Settings, Katalog, Kunden, Beleg und Gutschein speichern.
-16. Den zweistufig eingeklappten Entwicklerbereich öffnen; jeden Einzelreset abbrechen und Voucher-Reset gezielt bestätigen. Nicht gewählte Stores müssen erhalten bleiben, der Nummernstand darf weder beim Receipt- noch beim Voucher-Reset sinken.
+16. Den zweistufig eingeklappten Entwicklerbereich öffnen. Bei vorhandenem Beleg-/Gutscheinbestand Settings-, Receipt- und Voucher-Reset bestätigen: verständliche Sperrmeldung, alle Stores und Nummern unverändert. Erfolgreiche leere Resets nur in einer getrennten leeren Testinstallation prüfen.
 17. Grundadresse ohne Hash öffnen und „Start“ prüfen; anschließend eine konkrete gültige Hash-Route neu laden und den Routenerhalt prüfen.
 18. Optional im privaten Modus prüfen, ob Speicherung funktioniert oder der Fallbackhinweis verständlich erscheint.
 
