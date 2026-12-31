@@ -4076,7 +4076,7 @@
               if (width === 1280) {
                 doc().querySelector("#receiptInternalNote").value = "Nur Unternehmen B";
                 doc().querySelector('[data-action="save-receipt-note"]').click();
-                await waitFor(async () => (await client.readReceipts()).receipts.find(receipt => receipt.id === "view-b1").internalNote === "Nur Unternehmen B");
+                await waitFor(async () => api.receiptNoteEntries((await client.readReceipts()).receipts.find(receipt => receipt.id === "view-b1")).at(-1)?.note === "Nur Unternehmen B");
                 await waitFor(() => doc()?.querySelector(".receipt-action-notice"));
                 doc().querySelector('[data-record-payment="view-b1"]').click();
                 await waitFor(() => doc()?.querySelector('[data-payment-capture-method="paypal"]'));
@@ -4368,7 +4368,7 @@
           const noted = await client.saveReceiptNote(second.receipt.id, "Beta-Testnotiz", {
             label: "Interne Notiz aktualisiert", occurredAt: "2030-07-02T11:05:00.000Z"
           }, second.receiptsRecord);
-          assertEqual(noted.receipt.internalNote, "Beta-Testnotiz", "Belegnotiz im Beta-Profil wurde nicht gespeichert");
+          assertEqual(api.receiptNoteEntries(noted.receipt).at(-1)?.note, "Beta-Testnotiz", "Belegnotiz im Beta-Profil wurde nicht gespeichert");
           const cancelled = await client.commitReceiptCorrection(first.receipt.id, {
             id: "beta-cts-st-1", companyId: fixture.companyId, type: "cancellation", total: -39,
             completedAt: "2030-07-02T12:00:00.000Z"
@@ -7415,6 +7415,311 @@
     ];
   }
 
+  function buildReceiptNoteHistoryTests(context) {
+    const targetId = "receipt-existing";
+    const seed = async (label, legacy = "Vorhandene interne Notiz") => {
+      const client = context.makeClient(`receipt-note-history-${label}`);
+      const snapshot = completeTenantSnapshotFixture(client.tenantId);
+      const receipt = snapshot.stores.receipts.receipts.find(entry => entry.id === targetId);
+      receipt.note = receipt.internalNote = legacy;
+      await client.restoreTenantSnapshot(snapshot);
+      return client;
+    };
+    const stored = client => readCompleteSchemaDatabase(context.databaseName, client.tenantId);
+    return [
+      { name: "COMPLIANCE-006 Notizen: Legacytext bleibt erhalten; neue Inhalte, Benutzer und Zeit werden angehängt", run: async () => {
+        const client = await seed("append");
+        const before = await stored(client);
+        const user = before.records.settings.users[0];
+        const startedAt = Date.now();
+        const first = await client.saveReceiptNote(targetId, "  Erste Ergänzung\nmit Zeilenumbruch  ", {
+          id: "note-first", label: "Nicht übernehmen", occurredAt: "1900-01-01T00:00:00.000Z",
+          userSnapshot: { id: "forged", displayName: "Nicht übernehmen" }
+        }, before.records.receipts);
+        const afterFirst = clone(first.receipt);
+        const settings = await client.readSettings();
+        settings.users[0].displayName = "Späterer Anzeigename";
+        await client.writeSettings(settings);
+        const second = await client.saveReceiptNote(targetId, "Zweite Ergänzung", { id: "note-second" }, before.records.receipts);
+        const notes = api.receiptNoteEntries(second.receipt);
+        assertDeepEqual(notes.map(entry => entry.note), ["Vorhandene interne Notiz", "Erste Ergänzung\nmit Zeilenumbruch", "Zweite Ergänzung"], "Notizinhalt ging verloren oder wurde überschrieben");
+        assertEqual(notes[0].occurredAt, null, "Legacyzeit erfunden");
+        assertEqual(notes[0].userSnapshot, null, "Legacyautor erfunden");
+        assertDeepEqual(notes[1].userSnapshot, { id: user.id, displayName: user.displayName }, "Benutzersnapshot nicht aus aktuellem Settingsbestand");
+        assertEqual(notes[2].userSnapshot.displayName, "Späterer Anzeigename", "Zweite Notiz nahm alten Benutzernamen");
+        assert(Date.parse(notes[1].occurredAt) >= startedAt && Date.parse(notes[1].occurredAt) <= Date.now(), "Caller konnte Notiz zurückdatieren");
+        assertDeepEqual(second.receipt.activities.slice(0, -1), afterFirst.activities, "Frühere Aktivitäten wurden geändert");
+        const unchanged = receipt => { const result = clone(receipt); for (const key of ["activities", "activity", "updatedAt"]) delete result[key]; return result; };
+        assertDeepEqual(unchanged(second.receipt), unchanged(before.records.receipts.receipts.find(entry => entry.id === targetId)), "Notiz änderte historische Belegdaten");
+        client.closeDatabase();
+        assertDeepEqual(api.receiptNoteEntries((await client.readReceipts()).receipts.find(entry => entry.id === targetId)), notes, "Reload verlor Notizen");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Divergierende Legacyfelder bleiben beide sichtbar, ohne erfundene Historie", run: async () => {
+        const client = await seed("legacy-fields");
+        const records = await client.readReceipts();
+        const receipt = records.receipts.find(entry => entry.id === targetId);
+        receipt.note = "Weitere vorhandene Notiz";
+        receipt.activities.push({ label: "Interne Notiz aktualisiert", occurredAt: "2030-01-06T10:00:00.000Z" });
+        await seedBusinessRecordForTest(client, "receipts", records);
+        const result = await client.saveReceiptNote(targetId, "Neue Ergänzung", {}, records);
+        const notes = api.receiptNoteEntries(result.receipt);
+        assertDeepEqual(notes.map(entry => entry.note), ["Vorhandene interne Notiz", "Weitere vorhandene Notiz", "Neue Ergänzung"], "Legacyfeld verloren");
+        assert(notes.slice(0, 2).every(entry => entry.occurredAt === null && entry.userSnapshot === null), "Alter Aktivitätszeitpunkt wurde ohne Inhaltsbezug übernommen");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Gleiches Request-ID-Retry ist No-op, abweichender Inhalt gesperrt", run: async () => {
+        const client = await seed("idempotent", "");
+        const initial = await client.readReceipts();
+        const first = await client.saveReceiptNote(targetId, "Einmal speichern", { id: "note-retry" }, initial);
+        const before = await stored(client);
+        const repeated = await client.saveReceiptNote(targetId, "Einmal speichern", { id: "note-retry" }, initial);
+        assertEqual(repeated.created, false, "Retry erzeugte neue Notiz");
+        assertDeepEqual(repeated.record, first.record, "Retry lieferte veränderte Zeitstempel");
+        await assertRejects(() => client.saveReceiptNote(targetId, "Anderer Inhalt", { id: "note-retry" }, initial), "RECEIPT_NOTE_CONFLICT", "Request-ID mit anderem Inhalt");
+        assertDeepEqual(await stored(client), before, "Retry oder Konflikt veränderte Fachstores");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Zwei Verbindungen hängen verlustfrei an und deduplizieren dieselbe Aktion", run: async () => {
+        const client = await seed("parallel", "");
+        const second = api.createSettingsPersistence({ databaseName: context.databaseName, tenantId: client.tenantId });
+        const initial = await client.readReceipts();
+        try {
+          await Promise.all([
+            client.saveReceiptNote(targetId, "Erste Verbindung", { id: "parallel-a" }, initial),
+            second.saveReceiptNote(targetId, "Zweite Verbindung", { id: "parallel-b" }, initial)
+          ]);
+          const results = await Promise.all([
+            client.saveReceiptNote(targetId, "Ein gemeinsamer Request", { id: "parallel-same" }, initial),
+            second.saveReceiptNote(targetId, "Ein gemeinsamer Request", { id: "parallel-same" }, initial)
+          ]);
+          assertEqual(results.filter(result => result.created).length, 1, "Paralleles Retry doppelt gespeichert");
+          const notes = api.receiptNoteEntries((await client.readReceipts()).receipts.find(entry => entry.id === targetId));
+          assertEqual(notes.length, 3, "Parallele Notiz verloren oder dupliziert");
+          assertEqual(new Set(notes.map(entry => entry.id)).size, 3, "Notiz-IDs nicht eindeutig");
+        } finally { second.closeDatabase(); }
+      } },
+      { name: "COMPLIANCE-006 Notizen: Leere, zu lange und ungültige Eingaben ändern keine Daten", run: async () => {
+        const client = await seed("validation");
+        const initial = await client.readReceipts();
+        const before = await stored(client);
+        for (const [note, input] of [["  ", {}], ["x".repeat(2001), {}], ["Text", { id: "bad/id" }]]) {
+          await assertRejects(() => client.saveReceiptNote(targetId, note, input, initial), "RECEIPT_NOTE_INVALID", "Ungültige Notiz");
+        }
+        await assertRejects(() => client.saveReceiptNote("2030-000076", "Text", {}, initial), "RECEIPT_NOT_FOUND", "Sichtbare Nummer statt ID");
+        assertDeepEqual(await stored(client), before, "Validierungsfehler änderte Daten");
+        const maximum = await client.saveReceiptNote(targetId, "x".repeat(2000), {}, initial);
+        assertEqual(api.receiptNoteEntries(maximum.receipt).at(-1).note.length, 2000, "Maximallänge nicht speicherbar");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Fehlender gespeicherter Bestand kann nicht aus einem UI-Seed angelegt werden", run: async () => {
+        const client = await seed("missing");
+        const initial = await client.readReceipts();
+        await seedBusinessRecordForTest(client, "receipts", null);
+        const before = await stored(client);
+        await assertRejects(() => client.saveReceiptNote(targetId, "Nicht neu anlegen", {}, initial), "RECEIPT_NOT_FOUND", "Notiz importierte UI-Belegseed");
+        assertDeepEqual(await stored(client), before, "Fehlender Bestand wurde ersetzt");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Beleg- und Gutscheinabschluss importieren keine vorgefertigten Notizen", run: async () => {
+        const client = await seed("draft-bypass", "");
+        const settings = await configuredVoucherSaleFixture(client, await client.readSettings());
+        const before = await stored(client);
+        const note = { formatVersion: 1, type: "receipt_note", id: "forged-note", note: "Nicht importieren",
+          occurredAt: "1900-01-01T00:00:00.000Z", userSnapshot: { id: "forged", displayName: "Fremde Identität" } };
+        for (const fields of [{ note: "Freitext" }, { internalNote: "Freitext" }, { activities: [note] }, { activity: [note] }]) {
+          await assertRejects(() => client.commitReceipt(receiptDraftFixture("note-draft-bypass", fields), settings, before.records.receipts), "RECEIPT_NOTE_INVALID", "Vorgefertigte Belegnotiz");
+          const voucher = voucherDraftFixture("note-draft-voucher", { reference: "vch_note_bypass", code: "FRKA-NOTE-0001" });
+          await assertRejects(() => client.commitVoucherSale({ ...voucherSaleReceiptFixture(voucher), ...fields }, voucher, settings,
+            before.records.receipts, before.records.vouchers), "RECEIPT_NOTE_INVALID", "Vorgefertigte Gutscheinverkaufsnotiz");
+          assertDeepEqual(await stored(client), before, "Abgewiesener Notizimport änderte Nummern oder Geschäftsdaten");
+        }
+        await client.saveReceiptNote(targetId, "Ordentliche Ergänzung", { id: "real-note" }, before.records.receipts);
+        const current = await client.readReceipts();
+        const repeated = await client.commitReceipt(current.receipts.find(entry => entry.id === targetId), settings, current);
+        assertEqual(repeated.created, false, "Idempotenter Altbeleg-Retry mit gespeicherter Notiz wurde als Neuanlage behandelt");
+        assertEqual(api.receiptNoteEntries(repeated.receipt).at(-1).note, "Ordentliche Ergänzung", "Retry verlor echte Notiz");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Schreibfehler bleibt atomar und Retry funktioniert", run: async () => {
+        const client = await seed("write-failure");
+        const initial = await client.readReceipts();
+        const before = await stored(client);
+        (await client.openDatabase()).close();
+        await assertRejects(() => client.saveReceiptNote(targetId, "Erneut versuchen", { id: "failure-retry" }, initial), "RECEIPT_NOTE_FAILED", "Geschlossene Verbindung");
+        client.closeDatabase();
+        assertDeepEqual(await stored(client), before, "Fehler hinterließ halbe Notiz");
+        const result = await client.saveReceiptNote(targetId, "Erneut versuchen", { id: "failure-retry" }, initial);
+        assertEqual(api.receiptNoteEntries(result.receipt).at(-1).note, "Erneut versuchen", "Queue nach Fehler blockiert");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Backup/Restore erhält Inhalte; ältere und manipulierte Historien sind gesperrt", run: async () => {
+        const client = await seed("backup");
+        const old = await client.exportTenantSnapshot();
+        const result = await client.saveReceiptNote(targetId, "PRIVATE-BACKUP-NOTE", { id: "backup-note" }, await client.readReceipts());
+        const current = await client.exportTenantSnapshot();
+        await assertRejects(() => client.restoreTenantSnapshot(old), "RESTORE_DATA_LOSS", "Ältere Sicherung entfernte Notiz");
+        const changed = clone(current);
+        const changedReceipt = changed.stores.receipts.receipts.find(entry => entry.id === targetId);
+        changedReceipt.activities.at(-1).note = "Manipuliert";
+        changedReceipt.activity = clone(changedReceipt.activities);
+        await assertRejects(() => client.restoreTenantSnapshot(changed), "RESTORE_DATA_LOSS", "Bestehender Notizinhalt überschrieben");
+        for (const mode of ["missing-text", "missing-user", "bad-time", "duplicate"]) {
+          const invalid = clone(current);
+          const receipt = invalid.stores.receipts.receipts.find(entry => entry.id === targetId);
+          const entry = receipt.activities.at(-1);
+          if (mode === "missing-text") delete entry.note;
+          if (mode === "missing-user") delete entry.userSnapshot;
+          if (mode === "bad-time") entry.occurredAt = "nicht-datiert";
+          if (mode === "duplicate") receipt.activities.push(clone(entry));
+          assertThrows(() => client.validateTenantSnapshot(invalid), mode === "duplicate" ? "RECEIPT_NOTE_CONFLICT" : "RECEIPT_NOTE_INVALID", mode);
+        }
+        const encrypted = await backupApi.encryptTenantSnapshot(current, "Notizhistorie Backup Kennwort 2030");
+        const decrypted = await backupApi.decryptTenantSnapshot(encrypted, "Notizhistorie Backup Kennwort 2030");
+        const name = createDatabaseName();
+        const target = api.createSettingsPersistence({ databaseName: name, tenantId: client.tenantId });
+        try {
+          await target.restoreTenantSnapshot(decrypted);
+          assertDeepEqual(api.receiptNoteEntries((await target.readReceipts()).receipts.find(entry => entry.id === targetId)), api.receiptNoteEntries(result.receipt), "Restore verlor Notizinhalt oder Metadaten");
+        } finally { target.closeDatabase(); await deleteTestDatabase(name); }
+        assertDeepEqual((await client.exportTenantSnapshot()).stores, current.stores, "Negativrestore änderte Quellbestand");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Echter Transaktionsabbruch rollt Text, Historie und Zeitstempel zurück", run: async () => {
+        const client = await seed("transaction-abort");
+        const initial = await client.readReceipts();
+        const before = await stored(client);
+        const originalPut = IDBObjectStore.prototype.put;
+        let injected = false;
+        try {
+          IDBObjectStore.prototype.put = function (...args) {
+            const request = originalPut.apply(this, args);
+            if (!injected && this.name === api.constants.receiptsStoreName && args[0]?.tenantId === client.tenantId) {
+              injected = true;
+              const transaction = this.transaction;
+              request.addEventListener("success", () => transaction.abort());
+            }
+            return request;
+          };
+          await assertRejects(() => client.saveReceiptNote(targetId, "Atomare Ergänzung", { id: "abort-retry" }, initial), "TRANSACTION_ABORTED", "Abbruch nach erfolgreichem Putrequest");
+        } finally { IDBObjectStore.prototype.put = originalPut; }
+        assert(injected, "Abbruch nicht injiziert");
+        assertDeepEqual(await stored(client), before, "Abbruch hinterließ persistierte Teiländerung");
+        const result = await client.saveReceiptNote(targetId, "Atomare Ergänzung", { id: "abort-retry" }, initial);
+        assertEqual(api.receiptNoteEntries(result.receipt).length, 2, "Retry nach Abbruch duplizierte oder verlor Notiz");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Korrekturbelege und offene Zahlungen behalten ihre Fachwerte", run: async () => {
+        const client = await seed("lifecycle");
+        const settings = await client.readSettings();
+        const saved = await client.commitReceipt(receiptDraftFixture("note-open", { paymentStatus: "open", paymentMethod: null, payment: null, paymentRecordedAt: null, paymentEvents: [] }), settings, await client.readReceipts());
+        const correction = await client.commitReceiptCorrection(targetId, { id: "note-credit", type: "credit", total: -10, reason: "Teilkorrektur", correctionPositions: [{ sourcePosition: 1, amountCents: 1000 }] }, saved.receiptsRecord);
+        const before = await client.readReceipts();
+        for (const id of ["note-open", correction.receipt.id]) {
+          const original = before.receipts.find(entry => entry.id === id);
+          const result = await client.saveReceiptNote(id, "Nur interne Ergänzung", {}, before);
+          assertEqual(result.receipt.totalCents, original.totalCents, "Notiz änderte Betrag");
+          assertEqual(result.receipt.paymentStatus, original.paymentStatus, "Notiz änderte Zahlungsstatus");
+          assertDeepEqual(result.receipt.paymentEvents, original.paymentEvents, "Notiz erfasste Zahlung");
+          assertDeepEqual(result.receipt.correctionSnapshot, original.correctionSnapshot, "Notiz änderte Korrekturmarker");
+        }
+        const after = await client.exportTenantSnapshot();
+        assertEqual(after.stores.receipts.receipts.find(entry => entry.id === "note-open").paymentStatus, "open", "Notiz schloss Forderung");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Generische Writer dürfen Notizinhalt und Historie nicht verändern", run: async () => {
+        const client = await seed("generic");
+        await client.saveReceiptNote(targetId, "Geschützte Notiz", {}, await client.readReceipts());
+        const before = await stored(client);
+        for (const mode of ["content", "author", "time", "remove"]) {
+          const changed = clone(before.records.receipts);
+          const receipt = changed.receipts.find(entry => entry.id === targetId);
+          if (mode === "content") receipt.activities.at(-1).note = "Geändert";
+          if (mode === "author") receipt.activities.at(-1).userSnapshot.displayName = "Geändert";
+          if (mode === "time") receipt.activities.at(-1).occurredAt = "2000-01-01T00:00:00.000Z";
+          if (mode === "remove") receipt.activities.pop();
+          await assertRejects(() => client.writeReceipts(changed), "RECEIPTS_IMMUTABLE", mode);
+        }
+        assertDeepEqual(await stored(client), before, "Generischer Writer veränderte Notizen");
+      } },
+      { name: "COMPLIANCE-006 Notizen: Beleg, PDF, QR, Public Viewer und beide Exporttypen bleiben notizfrei", run: async () => {
+        const client = await seed("privacy", "PRIVATE-LEGACY-NOTE");
+        const initial = (await client.readReceipts()).receipts.find(entry => entry.id === targetId);
+        const beforeModel = documentApi.createReceiptDocumentModel(initial, documentOptions());
+        const result = await client.saveReceiptNote(targetId, "PRIVATE-APPENDED-NOTE", {}, await client.readReceipts());
+        const snapshot = await client.exportTenantSnapshot();
+        for (const outputMode of ["customer", "restricted", "tax-advisor"]) {
+          const model = documentApi.createReceiptDocumentModel(result.receipt, { ...documentOptions(), outputMode });
+          if (outputMode === "customer") assertDeepEqual(model, beforeModel, "Interne Notiz änderte Belegdokument");
+          const pdf = await globalThis.PDFLib.PDFDocument.load(await documentApi.createPdfBytes(model));
+          for (const secret of ["PRIVATE-LEGACY-NOTE", "PRIVATE-APPENDED-NOTE"]) assert(!visiblePdfText(pdf).includes(secret), "Interne Notiz im PDF");
+        }
+        const bundle = await publicDocumentApi.createPublicBundle(beforeModel, { baseUrl: "https://app.example.invalid/", qrService: qrApi });
+        const decoded = await publicDocumentApi.decodePublicLink(bundle.link, { qrService: qrApi });
+        assert(!JSON.stringify(decoded).includes("PRIVATE-"), "Interne Notiz im Public Viewer");
+        for (const exportType of ["tax-advisor", "own-data"]) {
+          const exported = exportApi.createExportFiles(snapshot, { exportType, periodType: "custom", dateFrom: "2030-01-01", dateTo: "2030-12-31", businessAreaId: "all" });
+          assert(!JSON.stringify(exported).includes("PRIVATE-"), "Interne Notiz im CSV-Export");
+        }
+        const packageResult = await exportPackageApi.createTaxAdvisorPackage(snapshot, {
+          exportType: "tax-advisor", periodType: "custom", dateFrom: "2030-01-01", dateTo: "2030-12-31", businessAreaId: "all"
+        });
+        const archive = await globalThis.JSZip.loadAsync(await packageResult.packageFile.content.arrayBuffer());
+        for (const entry of Object.values(archive.files).filter(file => !file.dir)) {
+          const content = entry.name.endsWith(".pdf") ? visiblePdfText(await globalThis.PDFLib.PDFDocument.load(await entry.async("uint8array"))) : await entry.async("string");
+          assert(!content.includes("PRIVATE-"), "Interne Notiz im Steuerberater-ZIP");
+        }
+      } },
+      ...[320, 390].map(width => ({ name: `COMPLIANCE-006 Notizen: UI ergänzt unveränderlich, erhält Fehlereingaben und verhindert Doppelklick bei ${width}px`, run: async () => {
+        const client = await seed(`ui-${width}`, "LEGACY-UI-NOTE");
+        const index = await fetch("../index.html", { cache: "no-store" }).then(response => response.text());
+        const frame = document.createElement("iframe");
+        frame.style.cssText = `position:fixed;left:-2000px;top:0;width:${width}px;height:807px;border:0`;
+        setIsolatedAppFrame(frame, isolatedAppMarkup(index, client, "receipts", context.databaseName, { beforeApp: `
+          window.noteFailure = true; window.noteSaveCalls = 0; window.noteExpectedErrors = 0;
+          const realNoteSave = window.FRECKA_PERSISTENCE.saveReceiptNote;
+          window.FRECKA_PERSISTENCE = Object.freeze({ ...window.FRECKA_PERSISTENCE, saveReceiptNote: async (...args) => {
+            window.noteSaveCalls += 1; await new Promise(resolve => setTimeout(resolve, 40));
+            if (window.noteFailure) throw new window.FRECKA_PERSISTENCE.PersistenceError('RECEIPT_NOTE_FAILED', 'Testfehler. Deine Eingabe bleibt erhalten.');
+            return realNoteSave(...args);
+          } });
+          const realError = console.error.bind(console);
+          console.error = (...args) => {
+            if (args.length === 1 && args[0] === '[FRECKA] Belegnotiz speichern fehlgeschlagen: RECEIPT_NOTE_FAILED') { window.noteExpectedErrors += 1; return; }
+            window.FRECKA_PRESCRIPTION_UI_ERRORS.push('unexpected-console-error'); realError(...args);
+          };
+        ` }));
+        document.body.append(frame);
+        const doc = () => frame.contentDocument;
+        const wait = async predicate => {
+          for (let attempt = 0; attempt < 160; attempt += 1) { if (await predicate()) return; await new Promise(resolve => setTimeout(resolve, 25)); }
+          throw new Error("Notiz-UI wurde nicht rechtzeitig bereit");
+        };
+        try {
+          await wait(() => doc()?.querySelector(`[data-open-receipt="${targetId}"]`));
+          doc().querySelector(`[data-open-receipt="${targetId}"]`).click();
+          await wait(() => doc()?.querySelector("#receiptInternalNote"));
+          assertEqual(doc().querySelector("#receiptInternalNote").value, "", "Gespeicherte Notiz wurde als editierbar vorbelegt");
+          assert(doc().querySelector(".receipt-note-history").textContent.includes("Zeitpunkt und Benutzer nicht dokumentiert"), "Legacygrenze fehlt");
+          const text = `PRIVATE-UI-NOTE-<img src=x onerror=alert(1)>\n${"Lang".repeat(80)}`;
+          const field = doc().querySelector("#receiptInternalNote");
+          field.value = text;
+          const before = await stored(client);
+          const button = doc().querySelector('[data-action="save-receipt-note"]');
+          button.click(); button.click();
+          await wait(() => !doc().querySelector("#receiptNoteNotice").hidden);
+          assertEqual(field.value, text, "Fehler leerte Notizeingabe");
+          assertEqual(frame.contentWindow.noteSaveCalls, 1, "Doppelklick startete zweite Speicherung");
+          assertEqual(frame.contentWindow.noteExpectedErrors, 1, "Fehlersimulation nicht ausgeführt");
+          assertDeepEqual(await stored(client), before, "Fehler schrieb Daten");
+          assert(!button.disabled && !field.readOnly, "Fehler blockiert erneuten Versuch");
+          frame.contentWindow.noteFailure = false;
+          button.click();
+          await wait(() => doc().querySelectorAll(".receipt-note-history li").length === 2);
+          assertEqual(doc().querySelector("#receiptInternalNote").value, "", "Erfolg leerte Eingabe nicht");
+          assert(!doc().querySelector(".receipt-note-history img"), "Notiz wurde als HTML ausgeführt");
+          assert(doc().querySelector(".receipt-note-history").textContent.includes(text), "Notizinhalt fehlt");
+          assert(doc().documentElement.scrollWidth <= width, "Notizhistorie läuft horizontal über");
+          assert(!doc().querySelector(".receipt-note-history").textContent.match(/\d{4}-\d{2}-\d{2}T/), "ISO-Zeitstempel sichtbar");
+          const receipt = (await client.readReceipts()).receipts.find(entry => entry.id === targetId);
+          assertEqual(api.receiptNoteEntries(receipt).length, 2, "Retry duplizierte Notiz");
+          assertEqual(receipt.internalNote, "LEGACY-UI-NOTE", "UI überschrieb Legacytext");
+          assertDeepEqual(frame.contentWindow.FRECKA_PRESCRIPTION_UI_ERRORS, [], "Unerwartete Browserfehler");
+        } finally { frame.contentWindow?.FRECKA_PRESISTENCE?.closeDatabase(); frame.remove(); }
+      } }))
+    ];
+  }
+
   function buildTests(context) {
     const cryptoPassphrase = "Sehr sicherer Backup Testsatz 2030";
     const wrongCryptoPassphrase = "Ganz andere sichere Passphrase";
@@ -7429,6 +7734,7 @@
       return encryptedFixturePromise;
     };
     return [
+      ...buildReceiptNoteHistoryTests(context),
       ...buildBusinessProtectionTests(context),
       ...buildNormalCorrectionTests(context),
       ...buildVoucherSaleCancellationTests(context),

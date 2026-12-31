@@ -23,6 +23,7 @@
     treatmentTemplateFormatVersion: 1,
     prescriptionTextMaxLength: 200,
     prescriptionNoteMaxLength: 2000,
+    receiptNoteMaxLength: 2000,
     treatmentDocumentationMaxLength: 4000,
     customerCareAdviceMaxLength: 300,
     treatmentTemplateTitleMaxLength: 80,
@@ -2330,6 +2331,13 @@
       amount: centsFrom(event.amountCents, event.amount) / 100
     }));
     const sourceActivities = Array.isArray(receipt.activities) ? receipt.activities : Array.isArray(receipt.activity) ? receipt.activity : [];
+    const noteIds = new Set();
+    sourceActivities.forEach(activity => {
+      if (activity?.type !== "receipt_note") return;
+      validateReceiptNoteActivity(activity);
+      if (noteIds.has(activity.id)) throw new PersistenceError("RECEIPT_NOTE_CONFLICT", "Die interne Notizhistorie enthält eine doppelte Notiz-ID.");
+      noteIds.add(activity.id);
+    });
     const activities = sourceActivities.filter(isPlainObject).map(activity => ({
       ...cloneSafe(activity),
       occurredAt: stableIso(activity.occurredAt, updatedAt)
@@ -2467,6 +2475,30 @@
       });
     }
     return cloneSafe(normalized);
+  }
+
+  function validateReceiptNoteActivity(entry) {
+    if (!isPlainObject(entry) || entry.formatVersion !== 1 || entry.type !== "receipt_note"
+      || typeof entry.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(entry.id)
+      || typeof entry.note !== "string" || !entry.note.trim() || entry.note !== entry.note.trim()
+      || entry.note.length > constants.receiptNoteMaxLength
+      || typeof entry.occurredAt !== "string" || !Number.isFinite(Date.parse(entry.occurredAt))
+      || !isPlainObject(entry.userSnapshot)
+      || !nullableStringId(entry.userSnapshot?.id) || !trimmedString(entry.userSnapshot?.displayName)) {
+      throw new PersistenceError("RECEIPT_NOTE_INVALID", "Die interne Notizhistorie ist unvollständig oder ungültig. Es wurde nichts verändert.");
+    }
+  }
+
+  // Read-only view of the existing legacy fields and appended activity entries.
+  // The legacy text has no reliable content-bound author/time evidence.
+  function receiptNoteEntries(receipt) {
+    const legacy = uniqueStrings([stringValue(receipt?.internalNote), stringValue(receipt?.note)])
+      .filter(note => note.trim()).map(note => ({ type: "legacy", note, occurredAt: null, userSnapshot: null }));
+    const activities = Array.isArray(receipt?.activities) ? receipt.activities : Array.isArray(receipt?.activity) ? receipt.activity : [];
+    return [...legacy, ...activities.filter(entry => entry?.type === "receipt_note").map(entry => {
+      validateReceiptNoteActivity(entry);
+      return cloneSafe(entry);
+    })];
   }
 
   function snapshotReceipts(runtimeData, tenantId = constants.tenantId) {
@@ -7148,6 +7180,11 @@
       if (existingById) {
         return { created: false, receipt: existingById, receiptsRecord: currentReceipts, settingsRecord: mergedSettings };
       }
+      if (trimmedString(draft.note) || trimmedString(draft.internalNote)
+        || [draft.activities, draft.activity].some(entries => Array.isArray(entries)
+          && entries.some(entry => entry?.type === "receipt_note"))) {
+        throw new PersistenceError("RECEIPT_NOTE_INVALID", "Interne Notizen können erst am gespeicherten Beleg ergänzt werden.");
+      }
       if (draft.correctionSnapshot !== undefined || draft.voucherSaleCancellationSnapshot !== undefined || ["credit", "cancellation"].includes(draft.receiptType || draft.type)) {
         throw new PersistenceError("CORRECTION_IMMUTABLE", "Korrekturen müssen über den Korrekturabschluss gespeichert werden.");
       }
@@ -7949,14 +7986,14 @@
                   ? normalizeReceiptsRecord(readRequest.result, seedRecord, tenantId).record
                   : normalizeReceiptsRecord(seedRecord, seedRecord, tenantId).record;
                 const settings = normalizeSettingsRecord(settingsRequest.result, settingsRequest.result, tenantId).record;
-                const outcome = operation(record, settings) || {};
+                const outcome = operation(record, settings, Boolean(readRequest.result)) || {};
                 validateCompanyEntityReferences(settings, {
                   receipts: record,
                   vouchers: { vouchers: [] },
                   prescriptions: { prescriptions: [] },
                   treatmentRecords: { treatmentRecords: [] }
                 });
-                record.updatedAt = new Date().toISOString();
+                if (outcome.changed !== false) record.updatedAt = new Date().toISOString();
                 operationResult = {
                   ...cloneSafe(outcome),
                   record: cloneSafe(record),
@@ -8068,23 +8105,40 @@
 
     function saveReceiptNote(receiptId, note, activityInput, seedReceiptsRecord) {
       const safeNote = stringValue(note).trim();
-      const activity = isPlainObject(activityInput) ? cloneSafe(activityInput) : {};
-      return mutateReceipts(seedReceiptsRecord, (record, settings) => {
+      const requestId = activityInput?.id === undefined ? createOpaqueLocalId("receipt_note") : activityInput.id;
+      if (!safeNote || safeNote.length > constants.receiptNoteMaxLength
+        || typeof requestId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId)) {
+        return Promise.reject(new PersistenceError("RECEIPT_NOTE_INVALID",
+          `Bitte eine Notiz mit 1 bis ${constants.receiptNoteMaxLength} Zeichen eingeben.`));
+      }
+      return mutateReceipts(seedReceiptsRecord, (record, settings, hasStoredRecord) => {
+        if (!hasStoredRecord) throw new PersistenceError("RECEIPT_NOT_FOUND", "Der gespeicherte Beleg wurde nicht gefunden.");
         const receipt = record.receipts.find(entry => entry.id === receiptId);
         if (!receipt) throw new PersistenceError("RECEIPT_NOT_FOUND", "Der Beleg wurde nicht gefunden.");
         assertCompanyProductive(settings, receipt.companyId, appBuild);
-        const occurredAt = stableIso(activity.occurredAt, new Date().toISOString());
-        receipt.note = safeNote;
-        receipt.internalNote = safeNote;
+        const user = settings.users.find(entry => entry.id === settings.activeUserId && entry.active === true);
+        if (!user || user.tenantId !== tenantId) throw new PersistenceError("RECEIPT_NOTE_INVALID", "Der aktive lokale Benutzer konnte nicht sicher zugeordnet werden.");
         receipt.activities = Array.isArray(receipt.activities) ? receipt.activities : [];
+        const existing = receipt.activities.find(entry => entry.id === requestId);
+        if (existing) {
+          if (existing.type !== "receipt_note" || existing.note !== safeNote || existing.userSnapshot?.id !== user.id) {
+            throw new PersistenceError("RECEIPT_NOTE_CONFLICT", "Diese Notiz wurde bereits mit anderem Inhalt gespeichert. Bitte den Beleg erneut öffnen.");
+          }
+          return { changed: false, receipt, created: false };
+        }
+        const occurredAt = new Date().toISOString();
         receipt.activities.push({
-          label: stringValue(activity.label, "Interne Notiz aktualisiert"),
-          date: stringValue(activity.date),
-          occurredAt
+          formatVersion: 1,
+          type: "receipt_note",
+          id: requestId,
+          label: "Interne Notiz ergänzt",
+          note: safeNote,
+          occurredAt,
+          userSnapshot: { id: user.id, displayName: user.displayName }
         });
         receipt.activity = receipt.activities;
         receipt.updatedAt = occurredAt;
-        return { changed: true, receipt };
+        return { changed: true, receipt, created: true };
       }, "RECEIPT_NOTE_FAILED", "Die interne Notiz konnte nicht lokal gespeichert werden.");
     }
 
@@ -8866,6 +8920,8 @@
     normalizeTreatmentRecordsRecord,
     validateTreatmentRecordReferences,
     snapshotReceipts,
+    receiptNoteEntries,
+    createReceiptNoteRequestId: () => createOpaqueLocalId("receipt_note"),
     calculateReceiptTax,
     prepareB2cInvoice,
     normalizeReceiptsRecord,

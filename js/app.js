@@ -3036,7 +3036,7 @@
       <div class="receipt-admin-list">
         ${receipts.length ? receipts.map(receipt => state.receiptFilter === "open" ? `<article class="open-payment-card">
           <button class="open-payment-card-main" type="button" data-open-receipt="${escapeHtml(receipt.id)}">
-            <span>${companyMarker(receipt)}<small>${escapeHtml(receipt.number)} · ${escapeHtml(formatGermanDate(receipt.date || receipt.completedAt || receipt.createdAt))}</small><strong>${escapeHtml(receiptCustomerLabel(receipt))}</strong><em>${escapeHtml(receipt.contextSnapshot?.businessArea?.label || "Geschäftsbereich")}</em>${receipt.internalNote ? `<span>${escapeHtml(receipt.internalNote)}</span>` : ""}</span>
+            <span>${companyMarker(receipt)}<small>${escapeHtml(receipt.number)} · ${escapeHtml(formatGermanDate(receipt.date || receipt.completedAt || receipt.createdAt))}</small><strong>${escapeHtml(receiptCustomerLabel(receipt))}</strong><em>${escapeHtml(receipt.contextSnapshot?.businessArea?.label || "Geschäftsbereich")}</em>${persistence.receiptNoteEntries(receipt).length ? `<span>${escapeHtml(persistence.receiptNoteEntries(receipt).at(-1).note)}</span>` : ""}</span>
             <strong>${formatCurrency(persistence.receiptOutstandingCents(receipt, data.receipts) / 100)}</strong>
           </button>
           <button class="button button-primary" type="button" data-record-payment="${escapeHtml(receipt.id)}">Zahlung erfassen</button>
@@ -3076,6 +3076,7 @@
   function renderReceiptDetail() {
     const receipt = receiptById(state.receiptDetailId);
     if (!receipt) { navigate("receipts", false); return; }
+    const noteEntries = persistence.receiptNoteEntries(receipt);
     const paidVoucher = receipt.voucherPayment ? voucherByReference(receipt.voucherPayment.reference) : null;
     const originalId = receipt.references?.originalReceiptId || receipt.referenceId;
     const originalMatches = data.receipts.filter(item => item.companyId === receipt.companyId
@@ -3159,9 +3160,16 @@
       ${receipt.correctionSnapshot ? `<p>${receipt.correctionSnapshot.refundStatus === "not-recorded" ? "Rückzahlung nicht erfasst. Diese Rechnungskorrektur bestätigt keine Auszahlung." : "Die offene Forderung wurde gemindert."}</p>` : ""}
 
       <section class="receipt-detail-card receipt-internal-notes">
-        <div class="receipt-section-title"><h2>Interne Notiz</h2></div>
-        <textarea id="receiptInternalNote" rows="3" placeholder="Zum Beispiel: Kunde reklamierte Farbe.">${escapeHtml(receipt.internalNote || "")}</textarea>
-        <button class="button button-secondary" type="button" data-action="save-receipt-note">Notiz speichern</button>
+        <div class="receipt-section-title"><h2>Interne Notizen</h2></div>
+        ${noteEntries.length ? `<ol class="receipt-note-history">${noteEntries.map(entry => `<li>
+          <p>${escapeHtml(entry.note)}</p>
+          <small>${entry.type === "legacy" ? "Vorhandene Notiz · Zeitpunkt und Benutzer nicht dokumentiert" : `${escapeHtml(formatStoredDateTime("", entry.occurredAt))} · ${escapeHtml(entry.userSnapshot.displayName)}`}</small>
+        </li>`).join("")}</ol>` : ""}
+        <p id="receiptNoteHint">Nur intern. Gespeicherte Notizen bleiben erhalten. Korrekturen bitte als neue Notiz ergänzen.</p>
+        <label for="receiptInternalNote">Neue Notiz ergänzen</label>
+        <textarea id="receiptInternalNote" rows="3" maxlength="${persistence.constants.receiptNoteMaxLength}" aria-describedby="receiptNoteHint receiptNoteNotice" placeholder="Zum Beispiel: Kunde reklamierte Farbe."></textarea>
+        <p id="receiptNoteNotice" role="alert" hidden></p>
+        <button class="button button-secondary" type="button" data-action="save-receipt-note">Notiz ergänzen</button>
       </section>
 
       <section class="receipt-primary-actions">
@@ -3180,6 +3188,11 @@
 
       ${state.successNotice ? `<div class="success-notice receipt-action-notice" role="status">${escapeHtml(state.successNotice)}</div>` : ""}
     </section>`;
+    document.getElementById("receiptInternalNote")?.addEventListener("input", event => {
+      delete event.currentTarget.dataset.noteRequestId;
+      const notice = document.getElementById("receiptNoteNotice");
+      if (notice) notice.hidden = true;
+    });
     prewarmDocumentOutput("receipt", receipt.id || receipt.number);
   }
 
@@ -8641,9 +8654,21 @@
     if (action === "save-receipt-note") {
       const receipt = receiptById(state.receiptDetailId);
       const field = document.getElementById("receiptInternalNote");
-      if (receipt && field) {
-        const now = new Date();
-        const date = formatGermanDateTime({ iso: now.toISOString() });
+      const button = document.querySelector('[data-action="save-receipt-note"]');
+      const notice = document.getElementById("receiptNoteNotice");
+      if (receipt && field && button && !button.disabled) {
+        const note = field.value.trim();
+        const showError = message => {
+          if (notice?.isConnected) { notice.textContent = message; notice.hidden = false; }
+        };
+        if (!note || note.length > persistence.constants.receiptNoteMaxLength) {
+          showError(`Bitte eine Notiz mit 1 bis ${persistence.constants.receiptNoteMaxLength} Zeichen eingeben.`);
+          field.focus();
+          return;
+        }
+        button.disabled = true;
+        field.readOnly = true;
+        let saved = false;
         pendingSettingsWrites += 1;
         setSettingsWritePending(true);
         try {
@@ -8653,21 +8678,23 @@
               userMessage: "Die interne Notiz konnte nicht sicher lokal gespeichert werden."
             });
           }
-          const result = await persistence.saveReceiptNote(receipt.id, field.value.trim(), {
-            label: "Interne Notiz aktualisiert",
-            date,
-            occurredAt: now.toISOString()
+          field.dataset.noteRequestId ||= persistence.createReceiptNoteRequestId();
+          const result = await persistence.saveReceiptNote(receipt.id, note, {
+            id: field.dataset.noteRequestId
           }, persistence.snapshotReceipts(data, persistence.tenantId));
           applyReceiptsRecord(result.record);
-          state.successNotice = "Interne Notiz wurde lokal gespeichert.";
+          saved = true;
+          if (field.isConnected && state.receiptDetailId === receipt.id) state.successNotice = "Interne Notiz wurde ergänzt und lokal gespeichert.";
         } catch (error) {
-          logPersistenceError("Belegnotiz speichern fehlgeschlagen", error);
-          state.successNotice = `Lokales Speichern fehlgeschlagen: ${persistenceErrorMessage(error, "Die interne Notiz konnte nicht gespeichert werden.")}`;
+          if (!["RECEIPT_NOTE_INVALID", "RECEIPT_NOTE_CONFLICT"].includes(error?.code)) logPersistenceError("Belegnotiz speichern fehlgeschlagen", error);
+          showError(persistenceErrorMessage(error, "Die interne Notiz konnte nicht gespeichert werden. Deine Eingabe bleibt erhalten."));
         } finally {
+          button.disabled = false;
+          field.readOnly = false;
           pendingSettingsWrites = Math.max(0, pendingSettingsWrites - 1);
           if (!pendingSettingsWrites) setSettingsWritePending(false);
         }
-        renderReceiptDetail();
+        if (saved && field.isConnected && state.receiptDetailId === receipt.id) renderReceiptDetail();
       }
       return;
     }

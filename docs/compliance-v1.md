@@ -10,7 +10,13 @@ Dies schließt COMPLIANCE-006 nicht insgesamt ab. Langzeitaufbewahrung, allgemei
 
 Die generischen Beleg-/Gutscheinwriter erlauben keine neuen, geänderten oder entfernten abgeschlossenen Geschäftseinträge. Unveränderte Einträge sind No-ops ohne Änderung historischer Zeitstempel; leere Initialisierung bleibt möglich. Zulässige Folgevorgänge verwenden weiterhin ausschließlich ihre bestehenden dedizierten Transaktionen. Settings-, Beleg- und Gutscheinreset sind direkt in der Persistenz-API gesperrt, sobald Belege oder Gutscheine vorhanden sind; Prüfung und mögliche Löschung liegen in derselben Transaktion. Eine Entwickler-URL, Bestätigung im UI oder vermutete Demo-Herkunft umgeht die Sperre nicht. Vorhandene Rezept-/Behandlungssperren bleiben bestehen.
 
-Keine Migration, kein neues Journal und keine Änderung bestehender Geschäftsdaten. Die inhaltliche Notizhistorie wird in diesem Teilblock noch nicht ergänzt. Geräteinhaber können Browserdaten außerhalb der App weiterhin verändern oder löschen; daraus folgt keine Manipulationssicherheitszusage. Vertrag und Prüfgrenzen: [Persistenz](persistence.md#compliance-006--generische-schreibpfade-und-produktive-reset-sperren).
+Keine Migration, kein neues Journal und keine Änderung bestehender Geschäftsdaten. Die inhaltliche Notizhistorie folgt im nachstehenden Teilblock. Geräteinhaber können Browserdaten außerhalb der App weiterhin verändern oder löschen; daraus folgt keine Manipulationssicherheitszusage. Vertrag und Prüfgrenzen: [Persistenz](persistence.md#compliance-006--generische-schreibpfade-und-produktive-reset-sperren).
+
+### Folgeteilblock: nachvollziehbare Notizhistorie
+
+Interne Belegnotizen sind nur noch ergänzbar. Neue Inhalte werden mit stabiler Notiz-/Request-ID, lokaler Speicherzeit und aktuellem Benutzer-Snapshot in der vorhandenen Belegaktivität gespeichert. Gespeicherte Einträge und Legacytexte werden nicht überschrieben; Berichtigungen erfolgen als neue Ergänzung. Wiederholung derselben Aktion ist idempotent, gleichzeitige Ergänzungen gehen nicht durch veraltete UI-Seeds verloren. Fehler erhalten den Eingabetext. Bestehende Legacytexte erhalten keine erfundenen Zeitpunkte oder Benutzer; zuvor überschriebene Inhalte können nicht rekonstruiert werden.
+
+Backup und Restore erhalten die Historie, der bestehende Verlustschutz sperrt ihren Rückbau. PDF, QR, Public Viewer und reguläre Exporte enthalten weiterhin keine internen Notiztexte. Kein neuer Store und keine Migration. Lokaler Anzeigename und Gerätezeit sind keine Authentifizierung oder externe Zeitbestätigung. Langzeitaufbewahrung, allgemeiner Änderungsnachweis und Verfahrensdokumentation bleiben offen. Technischer Vertrag: [Notizhistorie](persistence.md#compliance-006--nachvollziehbare-interne-belegnotizen).
 
 ## COMPLIANCE-005 – bestätigte Rückzahlung eines unbenutzten Gutscheins
 

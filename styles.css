@@ -1371,6 +1371,12 @@ body.work-mode:not(.catalog-mode) .flow-page {
   margin-bottom: 10px;
 }
 
+.receipt-note-history { margin: 0 0 16px; padding: 0; list-style: none; }
+.receipt-note-history li { padding: 12px 0; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.receipt-note-history p { margin: 0 0 6px; white-space: pre-wrap; }
+.receipt-note-history small { color: var(--muted); }
+.receipt-internal-notes label { display: block; margin-bottom: 6px; }
+
 
 /* UX-019 – zuverlässige In-App-Bestätigung statt Browser-confirm */
 .dialog-backdrop {
