@@ -32,7 +32,7 @@
     formatVersion: 2,
     companyProfileFormatVersion: 1,
     betaProductiveTestFormatVersion: 1,
-    betaProductiveTestBuilds: Object.freeze(["BETA-PREVIEW-002", "BETA-PREVIEW-003", "BETA-PREVIEW-004", "BETA-PREVIEW-005", "BETA-PREVIEW-006"]),
+    betaProductiveTestBuilds: Object.freeze(["BETA-PREVIEW-002", "BETA-PREVIEW-003", "BETA-PREVIEW-004", "BETA-PREVIEW-005", "BETA-PREVIEW-006", "BETA-PREVIEW-007"]),
     receiptNumberingFormatVersion: 1,
     companyLogoFormatVersion: 1,
     logoAssetFormatVersion: 1,

@@ -20,7 +20,7 @@ ODER
 (betaProductiveTest.enabled UND aktueller Build ausdrücklich freigegeben)
 ```
 
-Der aktuelle Vertrag erlaubt die Testfreigabe ausschließlich für die explizit genannten kanonischen Buildkennungen `BETA-PREVIEW-002`, `BETA-PREVIEW-003`, `BETA-PREVIEW-004`, `BETA-PREVIEW-005` und `BETA-PREVIEW-006`. Die am 29. November 2026 ausdrücklich freigegebene Ergänzung von `BETA-PREVIEW-006` führt die kontrollierte Zusatzprofil-Geräteabnahme in der Onboarding-Beta 0.11.15 fort. Es gibt weder Präfix- noch Wildcard-Freigaben. Hostname, URL und Installationsmodus sind keine Berechtigungsquelle. Jeder andere Build ignoriert ein gespeichertes Flag immer. Profil 1 verwendet unverändert den regulären Pfad und kann keine Beta-Testfreigabe erhalten.
+Der aktuelle Vertrag erlaubt die Testfreigabe ausschließlich für die explizit genannten kanonischen Buildkennungen `BETA-PREVIEW-002`, `BETA-PREVIEW-003`, `BETA-PREVIEW-004`, `BETA-PREVIEW-005`, `BETA-PREVIEW-006` und `BETA-PREVIEW-007`. Die am 29. November 2026 ausdrücklich freigegebene Ergänzung von `BETA-PREVIEW-006` führt die kontrollierte Zusatzprofil-Geräteabnahme in der Onboarding-Beta 0.11.15 fort. Es gibt weder Präfix- noch Wildcard-Freigaben. Hostname, URL und Installationsmodus sind keine Berechtigungsquelle. Jeder andere Build ignoriert ein gespeichertes Flag immer. Profil 1 verwendet unverändert den regulären Pfad und kann keine Beta-Testfreigabe erhalten.
 
 Das Zusatzprofil bleibt fachlich und lizenzrechtlich `activation_required`. Die UI bezeichnet den wirksamen Zustand ausschließlich als Beta-Testmodus und weist darauf hin, dass keine reguläre Lizenz besteht. Aktivieren und Deaktivieren verändern weder `license`, `licenseRuntime`, Serveridentität, Geräteschlüssel noch Nummernkreise.
 
@@ -30,7 +30,7 @@ Nach erfolgreicher zentraler Guard-Prüfung laufen Belege, Korrekturen, Gutschei
 
 ## Folgen
 
-BETA-PREVIEW-005 ergänzte als vierte exakt benannte Kennung die kontrollierte 0.11.14-Abnahme von 004D/005. BETA-PREVIEW-006 ergänzt mit ausdrücklicher Freigabe vom 29. November 2026 als fünfte Kennung ausschließlich die fortgesetzte lokale Geräteabnahme unter 0.11.15. Bestehende Freigaben bleiben erhalten; `BETA-PREVIEW-007`, erweiterte oder anders geschriebene Kennungen und Produktionsbuilds bleiben gesperrt. Produktstatus und portable Ausschlüsse ändern sich nicht.
+BETA-PREVIEW-005 ergänzte als vierte exakt benannte Kennung die kontrollierte 0.11.14-Abnahme von 004D/005. BETA-PREVIEW-006 ergänzte mit ausdrücklicher Freigabe vom 29. November 2026 als fünfte Kennung die fortgesetzte lokale Geräteabnahme unter 0.11.15. Für die Vorbereitung von 0.11.16 wurde am 31. Dezember 2026 ausschließlich die Ergänzung um `BETA-PREVIEW-007` ausdrücklich freigegeben. Bestehende Freigaben bleiben erhalten; `BETA-PREVIEW-008`, erweiterte oder anders geschriebene Kennungen und Produktionsbuilds bleiben gesperrt. Produktstatus, Profilfreigabevoraussetzung und portable Ausschlüsse ändern sich nicht. Die Ergänzung ist keine reguläre Lizenz oder Produktivfreigabe.
 
 - Die reale Beta kann produktive Pfade eines gezielt freigegebenen Zusatzprofils prüfen.
 - Der echte Status `activation_required` und die spätere Multi-Binding-Architektur bleiben unverändert.

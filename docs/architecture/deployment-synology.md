@@ -2,7 +2,7 @@
 
 Stand: 29. November 2026
 
-Geltungsbereich: historische Beta-Stände bis `0.11.14` / `BETA-PREVIEW-005`, vorbereitete Onboarding-Beta `0.11.15` / `BETA-PREVIEW-006` und lokaler automatisierter Beta-Release
+Geltungsbereich: historische Beta-Stände bis `0.11.15` / `BETA-PREVIEW-006`, vorbereitete iPhone-/iPad-Beta `0.11.16` / `BETA-PREVIEW-007` und lokaler automatisierter Beta-Release
 
 Der verbindliche Infrastrukturrahmen steht in `docs/architecture/FRECKA_Infrastructure_Blueprint_V1.0.md`. Dieses Dokument konkretisiert ausschließlich die statische Laufzeitmenge und ihre spätere Zuordnung zu Synology Web Station.
 
@@ -266,6 +266,10 @@ Der nachfolgende vorbereitete Stand 0.11.14 / BETA-PREVIEW-005 bündelt 004D/005
 ### 2.25 Vorbereitete Onboarding-Beta 0.11.15
 
 0.11.15 / BETA-PREVIEW-006 führt den getaggten Stand 0.11.14 fort und bündelt MULTI-COMPANY-007 sowie die geprüften Onboarding-Korrekturen bis ONBOARDING-005A und F2/F3. Der Asset-Key lautet `betapreview006-1`, der App-Shell-Cache `frecka-app-shell-0.11.15-betapreview006-1`; Schema 9 bleibt unverändert. Die zentrale Beta-Allowlist erhält nach ausdrücklicher Freigabe ausschließlich `BETA-PREVIEW-006`, ohne Änderung von Lizenzreferenz, Runtime oder portablen Formaten. Der technische Nachweis steht in `docs/releases/0.11.15.md`. Der tatsächlich live ausgelieferte Beta-Stand wird daraus nicht abgeleitet. Release-ID, Artefakt und Upload entstehen erst in einem späteren freigegebenen Schritt; Zielpfade, Deploymentlogik und manuelle Web-Station-/Gerätegates bleiben unverändert.
+
+### 2.26 Vorbereitete iPhone-/iPad-Beta 0.11.16
+
+0.11.16 / BETA-PREVIEW-007 bündelt die seit dem Tag v0.11.15 implementierten COMPLIANCE-003 bis -006-Teilblöcke einschließlich Zahlungs-/TSE-Textkorrekturen und Verfahrensvorlage. Asset-Key `betapreview007-1`, App-Shell-Cache `frecka-app-shell-0.11.16-betapreview007-1`, Schema 9. Die bestehende Beta-Allowlist erhält nach ausdrücklicher Nutzerfreigabe ausschließlich `BETA-PREVIEW-007`; reguläre Lizenzierung und portable Ausschlüsse bleiben unverändert. Freigabenachweis: [0.11.16](../releases/0.11.16.md). Android und direkter Mailversand folgen später. Keine Änderung an Allowlist der Laufzeitdateien, Zielpfaden, Deploymentlogik oder bewusster Updateaktivierung. Vorbereitung ist kein Tag, Artefakt, Upload, Live-Nachweis oder Produktiv-GO; Web Station und reale Geräteabnahmen bleiben manuell.
 
 ## 3. Abgeleitete Deployment-Prinzipien
 

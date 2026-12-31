@@ -98,6 +98,8 @@ Die bestätigten realen Tests und ihre Grenzen stehen ausschließlich im [Gerät
 
 ### Erreichter Implementierungsstand und verbleibende Gates
 
+Der konsolidierte Fachstand ist für [0.11.16 / BETA-PREVIEW-007](releases/0.11.16.md) vorgesehen. Dieser neue Nachweis enthält die Prüfungen der Versionsvorbereitung und die anschließende manuelle iPhone-/iPad-Testmatrix; die nachstehenden historischen lokalen Prüfergebnisse und 0.11.15-Gerätenachweise werden dadurch nicht umgedeutet.
+
 | Priorität | Bestehender Block / Gate | Nächster begrenzter Schritt | Abschlussnachweis |
 | --- | --- | --- | --- |
 | 1 | COMPLIANCE-003: Steuerstatus und Rechnungsfelder | B2C-Rechnungsangaben, Kleinunternehmerhinweis und Steuerkonsistenz sind implementiert; keine Freigabe beliebiger Steuerbefreiungsgründe oder B2B-/B2G-Verfahren. | Aktuelle Regression und reale Prüfung von Rechnung, Korrektur, PDF, Public Viewer und Export; betriebliche Steuereinrichtung fachlich bestätigen. |

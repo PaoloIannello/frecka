@@ -754,7 +754,7 @@ Diese Entscheidungen werden nicht geraten. Sie blockieren keine lokale Entwicklu
 
 ## 18. Verbindliche Begleitdokumente
 
-Aktueller Release-Prep: `0.11.15 / BETA-PREVIEW-006` bündelt die geprüften CSV-Beschriftungs- und Onboarding-Korrekturen seit 0.11.14; Freigabenachweis `docs/releases/0.11.15.md`. Asset-Key `betapreview006-1`, App-Shell-Cache `frecka-app-shell-0.11.15-betapreview006-1`, Schema 9. Die kontrollierte Beta-Allowlist erhält nur die exakte neue Buildkennung. Release-ID ausschließlich aus dem späteren echten Release-Commit ableiten. Diese Vorbereitung erzeugt weder Commit, Tag noch Artefakt oder Upload; reale Geräteabnahme und Web-Station-Umschaltung bleiben separate Gates.
+Aktueller Release-Prep: `0.11.16 / BETA-PREVIEW-007` bündelt die seit dem Tag v0.11.15 implementierten COMPLIANCE-003 bis -006-Teilblöcke einschließlich Zahlungs-/TSE-Textkorrekturen und Verfahrensvorlage; Freigabenachweis `docs/releases/0.11.16.md`. Asset-Key `betapreview007-1`, App-Shell-Cache `frecka-app-shell-0.11.16-betapreview007-1`, Schema 9. Die kontrollierte Beta-Allowlist erhält nach ausdrücklicher Nutzerfreigabe ausschließlich die exakte neue Buildkennung. Release-ID ausschließlich aus dem späteren echten Release-Commit ableiten. Diese Vorbereitung erzeugt weder Commit, Tag noch Artefakt oder Upload; reale iPhone-/iPad-Abnahme und Web-Station-Umschaltung bleiben separate Gates. Android und direkter Mailversand folgen später; Teilen/Speichern bleibt. Keine Produktivfreigabe.
 
 - `docs/architecture/FRECKA_Infrastructure_Blueprint_V1.0.md`;
 - `docs/architecture/deployment-synology.md`;
