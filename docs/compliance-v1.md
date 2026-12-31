@@ -1,5 +1,11 @@
 # FRECKA V1.0 – Betriebsmodell und TSE-Abgrenzung
 
+## Aktuelle Einordnung des lokalen Folgestands nach 0.11.15
+
+Die nachstehenden Abschnitte halten die einzelnen Implementierungsschritte einschließlich ihrer damaligen Grenzen fest. Aussagen wie „folgt“, „offen“ oder „in diesem Block nicht umgesetzt“ sind auf den jeweils genannten Teilblock zu beziehen, nicht als pauschaler aktueller Implementierungsstatus. Der konsolidierte Stand steht in der [Restplanung](beta-handoff.md#v10-restplanung-nach-beta-01115): B2C-Rechnungs-/Steuerprüfung, Gutschein-Konfiguration und steuerliche Verkaufs-/Einlösungs-/Exportpfade, normale Korrekturen, bestätigte Verkaufsstornos unbenutzter Gutscheine, Restore-Verlustschutz, Writer-/Reset-Sperren und Notizhistorie sind implementiert. Das ersetzt keine fachliche oder reale Geräteabnahme.
+
+Die [Betriebs- und Verfahrensvorlage](betriebsverfahren-v1.md) bleibt betriebsspezifisch auszufüllen und abzunehmen; Langzeitaufbewahrung und allgemeiner Änderungsnachweis sind nicht pauschal erledigt. Anfänglicher V1-Plattformumfang ist iPhone/iPad; Android und direkter Mailversand folgen später. Teilen/Speichern bleibt. Der lokale UI-Folgestand bezeichnet echte Zahlungsaufzeichnungen nicht mehr als Simulation und ersetzt pauschale TSE-Optionalitätszusagen durch einsatzbezogene Klärungshinweise. Keine TSE-Implementierung, Versionsänderung oder Produktivfreigabe.
+
 ## COMPLIANCE-006 – erster Teilblock: Restore-Verlustschutz
 
 Vollrestore und Sicherheitsbackup sind gegen den Verlust bereits bekannter Geschäftsvorfälle und die Rücksetzung bekannter Nummernstände abgesichert. Ein inkonsistenter aktueller Fachbestand wird nicht still überschrieben. Vorhandene konsistente Fachdaten verlangen eine aktuelle ausdrücklich ausgegebene Sicherheitskopie; vorbereitet bedeutet weder ausgegeben noch nachweislich auf einem Datenträger gespeichert. Die Prüfung wird direkt vor dem Schreiben atomar wiederholt. Ein leerer Ersatzbestand enthält dagegen kein Wissen über nach dem Backup entstandene Vorgänge anderer Geräte; der erforderliche Abgleich vor Weiterarbeit und die Grenze gegenüber Synchronisation werden ausdrücklich erläutert.

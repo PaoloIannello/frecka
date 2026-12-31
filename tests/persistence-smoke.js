@@ -5062,6 +5062,29 @@
       return () => { frame.contentWindow.Date = OriginalDate; };
     }
     return [
+      ...[320, 390].map(width => ({
+        name: `Freigabetexte: TSE-Status und Hilfe bleiben einsatzbezogen und lesend bei ${width}px`,
+        run: async () => {
+          const test = await fixture(`release-copy-${width}`, "first", "completed", width);
+          await runWithCleanup(async () => {
+            const before = await test.client.exportTenantSnapshot();
+            test.frame.contentWindow.location.hash = "#/settings-tse";
+            await waitFor(() => test.doc().querySelector('[data-help="tse"]'));
+            const text = test.doc().querySelector("main").textContent;
+            assert(text.includes("vom konkreten Einsatz") && text.includes("Steuerberatung oder dem Finanzamt"), "TSE-Einordnung fehlt in Statusseite");
+            assert(text.includes("Nicht aktiv") && text.includes("Nicht verbunden"), "Inaktiver TSE-Status fehlt");
+            assert(!test.doc().querySelector("main form, main input"), "TSE-Seite enthält eine Aktivierungseingabe");
+            test.doc().querySelector('[data-help="tse"]').click();
+            await waitFor(() => test.doc().querySelector("#bottomSheetContent")?.textContent.includes("vom konkreten Einsatz"));
+            const help = test.doc().querySelector("#bottomSheetContent").textContent;
+            assert(help.includes("Steuerberatung oder dem Finanzamt") && help.includes("keine Verbindung"), "TSE-Hilfe enthält keine Einsatz-/Verbindungsgrenze");
+            assert(!/TSE ist optional|vollständig nutzbar/.test(test.doc().body.textContent), "Pauschale TSE-Zusage sichtbar");
+            assert(test.doc().documentElement.scrollWidth <= width, "TSE-Status/Hilfe läuft horizontal über");
+            assertDeepEqual((await test.client.exportTenantSnapshot()).stores, before.stores, "Lesen von TSE-Status/Hilfe änderte Fachdaten");
+            assertDeepEqual(test.frame.contentWindow.FRECKA_PRESCRIPTION_UI_ERRORS, [], "TSE-Textprüfung verursacht Laufzeitfehler");
+          }, test.clean);
+        }
+      })),
       ...[320, 390].flatMap(width => ["single-purpose", "multi-purpose"].map(treatment => ({
         name: `COMPLIANCE-004E: Checkout mit Gutschein und Zuzahlung ${treatment} bei ${width} px`,
         run: async () => {
@@ -5084,7 +5107,10 @@
             doc().querySelector('[data-toggle-item]').click();
             doc().querySelector('[data-route="checkout"]').click();
             await waitFor(() => doc().querySelector('[data-payment-choice="voucher"]'));
+            assert(doc().querySelector(".page-copy").textContent.includes("Zahlungsart wählen"), "Checkout-Hinweis fehlt");
+            assert(!doc().querySelector(".payment-grid").closest("section").textContent.includes("Simulation"), "Echte Zahlungswahl wird als Simulation bezeichnet");
             doc().querySelector('[data-payment-choice="voucher"]').click();
+            assert(doc().querySelector('[data-action="checkout-voucher-qr"]').textContent.includes("Simulation"), "Simulierter QR-Scan ist nicht gekennzeichnet");
             doc().querySelector('#checkoutVoucherCode').value = voucher.code;
             doc().querySelector('#checkoutVoucherCode').dispatchEvent(new frame.contentWindow.Event('input', { bubbles: true }));
             doc().querySelector('[data-action="checkout-voucher-code"]').click();
@@ -9687,7 +9713,7 @@
           const renderSource = source.slice(renderStart, renderEnd);
           assert(source.includes('{ id: "settings-tse", icon: "T", title: "TSE-Vorbereitung"'), "TSE-Vorbereitung besitzt keine echte Einstellungsroute");
           assert(source.includes('else if (state.route === "settings-tse") renderTseSettings()'), "TSE-Route verwendet nicht die zentrale Ansicht");
-          ["TSE-Anbindung", "Nicht eingerichtet", "Anbieter", "fiskaly SIGN DE", "Nutzung", "Optional", "Status", "Nicht verbunden"].forEach(label => {
+          ["TSE-Anbindung", "Nicht eingerichtet", "Anbieter", "fiskaly SIGN DE", "Nutzung", "Nicht aktiv", "Status", "Nicht verbunden"].forEach(label => {
             assert(renderSource.includes(label), `TSE-Statusangabe fehlt: ${label}`);
           });
           assert(!renderSource.includes("<form") && !renderSource.includes("<input"), "TSE-Status ist entgegen TSE-002 bearbeitbar");
@@ -9695,7 +9721,14 @@
           const setupStart = source.indexOf("function setupStepContent()");
           const setupEnd = source.indexOf("function attachSetupStepBehavior()", setupStart);
           const setupSource = source.slice(setupStart, setupEnd);
-          assert(setupSource.includes("TSE ist optional") && setupSource.includes("eine Verbindung oder Aktivierung findet noch nicht statt"), "Einrichtungsassistent erklärt den optionalen TSE-Status nicht");
+          assert(setupSource.includes("TSE-Anforderungen klären") && setupSource.includes("eine Verbindung oder Aktivierung findet noch nicht statt"), "Einrichtungsassistent erklärt den inaktiven TSE-Status nicht");
+          for (const text of [setupSource, renderSource]) {
+            assert(text.includes("vom konkreten Einsatz") && text.includes("Steuerberatung oder dem Finanzamt"), "Einsatzbezogene TSE-Abgrenzung fehlt");
+          }
+          assert(!/TSE ist optional|ohne TSE vollständig nutzbar|Die TSE-Nutzung ist optional/.test(source), "Pauschale TSE-Freigabe ist wieder sichtbar");
+          assert(!source.includes("Zahlungsart simulieren") && !source.includes("Zahlungsart <span>nur Simulation"), "Produktiver Abschluss wird als Simulation dargestellt");
+          assert(source.includes("Beleg prüfen, Kundendaten ergänzen und Zahlungsart wählen."), "Neutraler Checkout-Hinweis fehlt");
+          assert(source.includes("QR-Code scannen <small>Simulation</small>"), "Tatsächlich simulierter QR-Scan ist nicht mehr gekennzeichnet");
         }
       },
       {

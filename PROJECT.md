@@ -301,13 +301,15 @@ Diese Liste wird bei neuen Erkenntnissen erweitert, ohne erledigte und offene Pu
 
 ### Freigabekriterien für 1.0
 
+Historischer Gerätenachweis: [Beta 0.11.15 – reale iPhone-/iPad-Tests](docs/releases/0.11.15.md#nachgelagerter-release--und-gerätenachweis--29-november-2026). Er gilt nicht als Abnahme der späteren COMPLIANCE-Änderungen. Die [konsolidierte Restplanung](docs/beta-handoff.md#v10-restplanung-nach-beta-01115) trennt implementierte Teilblöcke von offenen Abnahmen. Freigegebener anfänglicher V1-Plattformumfang ist iPhone/iPad; Android und direkter Mailversand folgen später. Teilen/Speichern bleibt. Android-Tests bleiben eingeplant und gelten nicht als bestanden. Keine Produktivfreigabe.
+
 - Kernabläufe funktionieren nach Erstinstallation ohne Netzwerk;
 - kein Kernablauf verliert Daten bei Reload, App-Wechsel oder kontrolliertem Update;
 - Migrationen aus allen freigegebenen Vorversionen sind getestet;
 - verschlüsseltes Backup und Restore sind erfolgreich auf Zielgeräten geprüft;
 - die Synology empfängt keine Geschäftsdaten;
 - Public Viewer und Share-Service erzeugen keine zentrale oder zusätzliche lokale Geschäftsdatenablage;
-- Public-QRs innerhalb der freigegebenen Größengrenzen sowie PDF-, URL- und Download-Fallbacks sind mit realen iOS-/iPadOS- und Android-Geräten geprüft;
+- Public-QRs innerhalb der freigegebenen Größengrenzen sowie PDF-, URL- und Download-Fallbacks sind mit realen iPhone-/iPad-Geräten geprüft; die entsprechenden Android-Gates gelten vor einer späteren Android-Freigabe;
 - Kamera-Scans der maximal zugelassenen QR-Dichte und native Share-Abläufe sind auf realen Zielgeräten abgenommen; ein erfolgreicher Encoder- oder Browser-Smoke-Test allein genügt nicht;
 - Sicherheits-, Datenschutz-, Barrierefreiheits- und Performanceprüfung sind abgeschlossen;
 - Nutzer- und Wiederherstellungsdokumentation ist vorhanden.

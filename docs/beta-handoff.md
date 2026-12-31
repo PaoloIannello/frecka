@@ -87,3 +87,42 @@ BRANDING-001/002 bleibt unverändert: Unternehmen und Geschäftsbereiche akzepti
 ## Freigabegrenze
 
 Die Codebasis ist nach bestandener Regression für einen neuen, bewusst eingerichteten Beta-Mandanten vorbereitet. Der reale Übergang bleibt ein manuelles Gate: neuer iPhone-/Home-Screen-Erststart, vollständige Checkliste, verschlüsselte Erstsicherung und Zielgerätetest. Die individuelle TSE-Einordnung des definierten Betriebsmodells ist keine allgemeine Steuerfreigabe und keine Produktivfreigabe. Kleinunternehmer-/Steuerbefreiungslogik, Rechnungsangaben, Gutscheine, Teilkorrekturen sowie GoBD-/Restore-/Aufbewahrungsgrenzen bleiben nach `docs/compliance-v1.md` eigenständige V1-Gates.
+
+## V1.0-Restplanung nach Beta 0.11.15
+
+Historische Basis: 29. November 2026; nach den implementierten COMPLIANCE-003 bis -006-Teilblöcken konsolidiert. Das vorstehende Erststartinventar und der Gerätenachweis bleiben historische Nachweise ihrer jeweiligen Softwarestände, keine Vollständigkeitsgarantie für spätere Änderungen.
+
+Verbindlicher anfänglicher V1-Umfang: iPhone/iPad. Android und direkter Mailversand folgen später; Teilen/Speichern bleibt erhalten. Die bestehenden Android-Funktionen und Tests werden nicht entfernt. Diese Scope-Entscheidung ersetzt keine Geräte- oder Produktivabnahme.
+
+Die bestätigten realen Tests und ihre Grenzen stehen ausschließlich im [Gerätenachweis 0.11.15](releases/0.11.15.md#nachgelagerter-release--und-gerätenachweis--29-november-2026). iPhone-Update/Bestand/Offline sowie iPad-Einrichtung, Beleg/PDF/QR, Neustart und Offline-Nutzung nach Sicherungseinspielung sind im dort beschriebenen Umfang erfolgreich. Die Datenbestände bleiben gerätelokal; Restore ist keine Synchronisierung und keine Lizenzübertragung.
+
+### Erreichter Implementierungsstand und verbleibende Gates
+
+| Priorität | Bestehender Block / Gate | Nächster begrenzter Schritt | Abschlussnachweis |
+| --- | --- | --- | --- |
+| 1 | COMPLIANCE-003: Steuerstatus und Rechnungsfelder | B2C-Rechnungsangaben, Kleinunternehmerhinweis und Steuerkonsistenz sind implementiert; keine Freigabe beliebiger Steuerbefreiungsgründe oder B2B-/B2G-Verfahren. | Aktuelle Regression und reale Prüfung von Rechnung, Korrektur, PDF, Public Viewer und Export; betriebliche Steuereinrichtung fachlich bestätigen. |
+| 2 | COMPLIANCE-004B–F: Gutscheine | Konfiguration, Einzweck-/Mehrzweckverkauf, Einlösung mit Zuzahlung sowie Dokument-/Exporttrennung sind implementiert. Historische ungeklärte Vorgänge bleiben separat ungeklärt; keine automatische Umklassifizierung. | Reale Verkaufs-/Einlösungs-/Exportfälle prüfen; konkrete betriebliche Einordnung und Altbestandsbehandlung bleiben fachliche Abnahmen. |
+| 3 | COMPLIANCE-005: Korrekturen | Normale Voll-/Teilkorrekturen und Verkaufsstorno unbenutzter steuerlich eingeordneter Gutscheine mit bestätigter voller Rückzahlung sind implementiert. Fehlbuchung ohne Geldfluss, Teilrückzahlung und Einlösungsstorno bleiben gesperrt. | Ursprungsreferenzen, Restforderungen, Steuer-/Dokumentsummen und Sperren real prüfen; keine Zusage weiterer Gutschein-Korrekturen. |
+| 4 | COMPLIANCE-006: Aufbewahrung und Restore | Restore-Verlustschutz, Sicherheitsbackup, generische Writer-/Reset-Sperren und ergänzende Notizhistorie sind implementiert. [Betriebs- und Verfahrensvorlage](betriebsverfahren-v1.md) liegt als Entwurf vor. Kein allgemeines revisionssicheres Archiv. | Betriebliche Ablage, Fristen, Reproduktion und Verfahren ergänzen und fachlich abnehmen; aktuelle Restore-/Negativfälle und reale Probe nachweisen. |
+| 5 | LICENSE-006 und weitere Lizenzblöcke | Zuerst den bestehenden Preflight und reale gerätelokale CryptoKey-Persistenz prüfen; erst danach den vorhandenen Lizenzvertrag umsetzen. | Nachweis der Schlüsselbeständigkeit und später der profilbezogenen Aktivierung/Geräteübertragung; lokale Beta-Ausnahme bleibt keine reguläre Lizenz. |
+| Später | Direkter Mailversand und Android | Bewusst außerhalb des anfänglichen V1-Umfangs. Mailrelay bleibt ein separater Infrastrukturblock; vorhandenes Teilen/Speichern bleibt. | Eigene Freigabe vor Einführung; keine Zustellungszusage durch einen geöffneten Share-Dialog. |
+| Begleitend | Datenverlustschutz und UX | Persistenz von Belegentwürfen gegen das bestehende V1.0-Ziel prüfen; Installation, Unterbrechen/Fortsetzen, Manifest/Icons und Offline-Bereitschaft abschließend abnehmen. | Kein ungeklärter Entwurfsverlust; erfüllte oder ausdrücklich entschiedene V1.0-Grenzen. |
+| Vor Produktivfreigabe | Geräte, Sicherheit und Dokumentation | Gerätefälle, Datenschutz, Barrierefreiheit, Performance und Nutzer-/Wiederherstellungsanleitung vollständig abnehmen. | Separate ausdrückliche Produktivfreigabe, nicht aus Beta-GO ableiten. |
+
+Für die nächste kontrollierte iPhone-/iPad-Beta sind nach diesen Textkorrekturen der unabhängige Diff-Audit und die vollständige aktuelle Regression erforderlich. Danach folgt eine gesondert freizugebende Versionsvorbereitung mit neuem Release-Nachweis. Erst nach Commit/Push und sauberem Release-HEAD darf der etablierte Tag-/Artefakt-/Uploadprozess starten. Keine dieser Stufen ist eine Produktivfreigabe. Lizenzierung, Entwurfspersistenz und die betrieblichen Aufbewahrungsangaben werden dadurch nicht als erledigt markiert; offene Punkte verhindern nicht automatisch ein kontrolliertes Beta-Testrelease mit ausgewiesenem Testumfang.
+
+Lokaler Prüfnachweis dieses Text-/Konsolidierungsstands: 504 Browser-/IndexedDB-Fälle bestanden, 0 fehlgeschlagen, isolierte Testdatenbank vollständig gelöscht. Die Regression enthält TSE-Status/Hilfe bei 320/390 px ohne horizontalen Überlauf oder Fachdatenänderung sowie Checkout-Textprüfungen bei Einzweck-/Mehrzweck-Einlösung. `scripts/verify-release.sh` einschließlich PDF-/QR-, Backup-Ausgabe-, Update-/Offline-, Deployment- und Release-Automations-Smoke-Tests sowie `git diff --check` bestanden. Die Infrastruktur-Smokes verwenden lokale Testumgebungen, keinen echten Transfer. Kein realer iPhone-/iPad-, Tastatur- oder Screenreader-Nachweis dieses Folgestands; unabhängiger Diff-Audit weiterhin erforderlich.
+
+### Auffälligkeiten aus der iPad-Sichtprüfung
+
+- Die damalige Bezeichnung des regulären Zahlungsabschlusses als Simulation wird im lokalen Folgestand durch „Zahlungsart wählen“ ersetzt. Die Kennzeichnung tatsächlich simulierter QR-Scans bleibt erhalten; Zahlungslogik und Speicherung bleiben unverändert.
+- Pauschale TSE-Optionalitäts-/Nutzbarkeitszusagen in Assistent, Statusseite und Hilfe werden im lokalen Folgestand durch einsatzbezogene Hinweise zur Klärung mit Steuerberatung oder Finanzamt ersetzt. Keine allgemeine Befreiung, neue TSE-Pflicht oder Anbieterkommunikation.
+- Die Testbelegvorschau und der anschließende reguläre Abschluss sind deutlich getrennte Vorgänge. Ein regulärer Testabschluss verbraucht eine Nummer und ist nicht nachträglich als unverbindliche Vorschau zu behandeln.
+
+Die Textkorrekturen sind noch nicht veröffentlicht und ändern den historischen Gerätenachweis nicht. Dieser Konsolidierungsblock implementiert keine neue Fachfunktion und ersetzt keine rechtliche Abnahme des konkreten Betriebs.
+
+### Android bleibt eingeplant
+
+Android wurde zunächst ohne Termin zurückgestellt und ist durch die nachfolgend ausdrücklich freigegebene Plattformentscheidung nicht Teil der anfänglichen V1-Freigabe. Es bleibt später eingeplant und gilt nicht als abgenommen. Die Android-Gates gelten vor einer späteren Android-Freigabe, nicht als Pflichtabnahme für die kontrollierte iPhone-/iPad-Beta.
+
+Bei Wiederaufnahme: reales Gerät mit Android-/Browserversion dokumentieren; Installation, Ersteinrichtung, Update, Offline-Kaltstart, Beleg nach Neustart, Backup/Restore, CSV/ZIP, PDF, QR einschließlich Grenzdichte und native Share-/Speichern-/Abbruchfälle prüfen. Für LICENSE-006 CryptoKey-Persistenz gesondert nachweisen. Screenshots oder iPad-Erfolge ersetzen diese Tests nicht.
